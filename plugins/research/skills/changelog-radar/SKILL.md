@@ -91,7 +91,7 @@ If `$SCRATCH_DIR/survivors.json` is empty `[]` after a successful harvest, repor
 
 ### 3. Evaluate each survivor for concrete repo impact
 
-For each surviving candidate:
+For each surviving candidate (if an entry has `fromPending: true` because it scrolled off the live feed and carries only `id`, `link`, `published`, and `score`, inspect the announcement at its `link` URL first):
 
 1. **Check actual repo code**:
    - Does this announcement affect files currently in the repo?

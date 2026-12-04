@@ -153,16 +153,24 @@ def read_json_file(path):
     return json.loads(text)
 
 
+def _emit_lock_wait_signal(signal_path):
+    if signal_path:
+        with open(signal_path, "w", encoding="utf-8") as sf:
+            sf.write("waiting")
+
+
 @contextlib.contextmanager
-def locked_state(state_path):
+def locked_state(state_path, wait_signal_path=None):
     """Context manager to lock shared state across read, check, and write (prevents CAS races)."""
     if not state_path:
         yield
         return
+    signal_path = wait_signal_path or os.environ.get("CHANGELOG_RADAR_LOCK_WAIT_FILE")
     lock_name = f"changelog-radar-{hashlib.sha256(os.path.abspath(state_path).encode('utf-8')).hexdigest()[:16]}.lock"
     lock_path = os.path.join(tempfile.gettempdir(), lock_name)
     with open(lock_path, "a+b") as lock_f:
         if fcntl is not None:
+            _emit_lock_wait_signal(signal_path)
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
             try:
                 yield
@@ -177,6 +185,7 @@ def locked_state(state_path):
                 lock_f.write(b" ")
                 lock_f.flush()
             lock_f.seek(0)
+            _emit_lock_wait_signal(signal_path)
             msvcrt.locking(lock_f.fileno(), msvcrt.LK_LOCK, 1)
             try:
                 yield
@@ -187,6 +196,7 @@ def locked_state(state_path):
                 except OSError:
                     pass
         else:
+            _emit_lock_wait_signal(signal_path)
             yield
 
 
@@ -455,8 +465,8 @@ def build_profile(cwd, config):
 
 def score_record(rec, profile_terms):
     """Score record relevance based on title, category, and summary matches."""
-    title_lower = rec["title"].lower()
-    summary_lower = rec["summary"].lower()
+    title_lower = (rec.get("title") or "").lower()
+    summary_lower = (rec.get("summary") or "").lower()
     cats_lower = [c.lower() for c in rec.get("categories", [])]
 
     matched = set()
@@ -530,6 +540,18 @@ def get_feed_state(state, feed_url):
     }
 
 
+def sanitize_pending_entry(item):
+    """Keep only non-prose metadata in pending entries (never persist raw feed text)."""
+    entry = {
+        "id": item.get("id"),
+        "link": item.get("link", ""),
+        "published": item.get("published"),
+    }
+    if item.get("score") is not None:
+        entry["score"] = item["score"]
+    return entry
+
+
 def prefilter(records, profile, state=None, feed_url=None, max_count=None, return_overflow=False):
     """Filter out seen/old records and score surviving records by relevance."""
     feed_state = get_feed_state(state, feed_url)
@@ -568,20 +590,33 @@ def prefilter(records, profile, state=None, feed_url=None, max_count=None, retur
             if pub_dt and (hw_dt - pub_dt).total_seconds() > LOOKBACK_DAYS * 86400:
                 continue
 
-        score, matched = score_record(r, profile_terms)
-        if score > 0:
-            candidates.append({
-                **r,
-                "score": score,
-                "matchedTerms": matched,
-            })
+        if "title" in r:
+            score, matched = score_record(r, profile_terms)
+            if score > 0:
+                candidates.append({
+                    **r,
+                    "score": score,
+                    "matchedTerms": matched,
+                })
+        else:
+            # Pending entry whose ID scrolled off the live feed; carry forward saved score & link
+            saved_score = r.get("score")
+            if isinstance(saved_score, (int, float)) and saved_score > 0 and r.get("link"):
+                candidates.append({
+                    "id": rid,
+                    "link": r["link"],
+                    "published": r.get("published"),
+                    "score": saved_score,
+                    "matchedTerms": [],
+                    "fromPending": True,
+                })
 
     # Sort descending by score, then newest date descending (stable sort)
     candidates.sort(key=lambda x: x.get("published") or "", reverse=True)
     candidates.sort(key=lambda x: x["score"], reverse=True)
     if max_count is not None and max_count >= 0:
         survivors = candidates[:max_count]
-        overflow = candidates[max_count:]
+        overflow = [sanitize_pending_entry(c) for c in candidates[max_count:]]
     else:
         survivors = candidates
         overflow = []
@@ -710,16 +745,17 @@ def cmd_advance(args):
                 latest_date = pub
 
         # Update pending items:
-        # Start with existing pending items, minus items processed in this run
+        # Start with existing pending items, minus items processed in this run.
+        # Sanitize all pending records so raw feed text is never persisted in state.
         existing_pending = [
-            p for p in feed_state.get("pending", [])
+            sanitize_pending_entry(p) for p in feed_state.get("pending", [])
             if p.get("id") and p["id"] not in processed_ids and p["id"] not in seen_ids
         ]
         new_pending_map = {p["id"]: p for p in existing_pending}
         for p in pending_items:
             pid = p.get("id")
             if pid and pid not in processed_ids and pid not in seen_ids:
-                new_pending_map[pid] = p
+                new_pending_map[pid] = sanitize_pending_entry(p)
 
         updated_pending = list(new_pending_map.values())[:RECENT_IDS_KEEP]
         trimmed_ids = seen_ids[:RECENT_IDS_KEEP]
