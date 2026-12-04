@@ -1213,6 +1213,56 @@ with cr.locked_state(r'{state_file}'):
         self.assertEqual([r["id"] for r in recs], ["cap-1"])
         self.assertIn("repeated page 1 on ?paged=2", err_buf.getvalue())
 
+    def _harvest_with_failing_paged_probe(self, paged_2):
+        """Harvest a one-page RSS feed whose ?paged=2 probe is answered by paged_2(url)."""
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        import types
+        cr = importlib.import_module("changelog-radar")
+
+        page1 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>WAF Feed</title>
+  <item><title>Post 1</title><link>https://example.com/1</link><guid>waf-1</guid><pubDate>Fri, 04 Dec 2026 10:00:00 +0000</pubDate><description>One</description></item>
+</channel></rss>"""
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com/feed/":
+                return self._FakeHttpResponse(page1, url)
+            if url == "https://example.com/feed/?paged=2":
+                return paged_2(url)
+            raise AssertionError(f"Unexpected URL {url}")
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                cr.cmd_harvest(types.SimpleNamespace(feed="https://example.com/feed/", cwd=self.tmp.name, user_agent=None))
+        return json.loads(out_buf.getvalue()), err_buf.getvalue()
+
+    def test_harvest_keeps_page_one_when_paged_probe_is_forbidden(self):
+        import urllib.error
+
+        def forbidden(url):
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
+
+        recs, err = self._harvest_with_failing_paged_probe(forbidden)
+        self.assertEqual([r["id"] for r in recs], ["waf-1"])
+        self.assertIn("stopped ?paged= probing", err)
+        self.assertIn("HTTP 403", err)
+
+    def test_harvest_keeps_page_one_when_paged_probe_returns_html(self):
+        html = b"<!DOCTYPE html><html><body><p>Page not found</p></body></html>"
+        recs, err = self._harvest_with_failing_paged_probe(lambda url: self._FakeHttpResponse(html, url))
+        self.assertEqual([r["id"] for r in recs], ["waf-1"])
+        self.assertIn("stopped ?paged= probing", err)
+
+    def test_harvest_keeps_page_one_when_paged_probe_returns_non_feed_xml(self):
+        xml = b"<?xml version=\"1.0\"?><html><body>soft 404</body></html>"
+        recs, err = self._harvest_with_failing_paged_probe(lambda url: self._FakeHttpResponse(xml, url))
+        self.assertEqual([r["id"] for r in recs], ["waf-1"])
+        self.assertIn("not an RSS or Atom feed", err)
+
     def test_prefilter_warns_on_potential_feed_gap(self):
         state_file = os.path.join(self.tmp.name, "s_gap.json")
         prof_file = os.path.join(self.tmp.name, "p_gap.json")

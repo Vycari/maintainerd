@@ -866,10 +866,22 @@ def cmd_harvest(args):
             if paged_url in visited_urls:
                 break
             visited_urls.add(paged_url)
-            content, _ = fetch_url_with_headers(paged_url, ua, allow_not_found=True)
-            if content is None:
+            # The probe is a guess, so it is best effort: a server or WAF that rejects the
+            # unknown query (403, 429, 5xx after retries) or answers with something that is
+            # not a feed (an HTML soft-404) ends pagination with a warning and keeps the pages
+            # already fetched. fetch_url_with_headers and parse_feed_xml report failure through
+            # die(), which raises SystemExit.
+            try:
+                content, _ = fetch_url_with_headers(paged_url, ua, allow_not_found=True)
+                page_records = parse_feed_xml(content) if content is not None else []
+            except SystemExit as e:
+                reason = str(e.code).removeprefix("changelog-radar: ")
+                print(
+                    f"changelog-radar: warning: stopped ?paged= probing at {paged_url} ({reason}); "
+                    f"keeping {len(all_records)} records from earlier pages",
+                    file=sys.stderr,
+                )
                 break
-            page_records = parse_feed_xml(content)
             if not page_records:
                 break
             added = _append_unique_records(all_records, seen_ids, page_records)
