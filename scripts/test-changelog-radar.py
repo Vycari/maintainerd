@@ -1263,6 +1263,29 @@ with cr.locked_state(r'{state_file}'):
         self.assertEqual([r["id"] for r in recs], ["waf-1"])
         self.assertIn("not an RSS or Atom feed", err)
 
+    def test_harvest_keeps_page_one_when_paged_probe_has_a_bad_status_line(self):
+        import http.client
+
+        def bad_status(url):
+            raise http.client.BadStatusLine("garbage")
+
+        recs, err = self._harvest_with_failing_paged_probe(bad_status)
+        self.assertEqual([r["id"] for r in recs], ["waf-1"])
+        self.assertIn("BadStatusLine", err)
+
+    def test_harvest_keeps_page_one_when_paged_probe_body_is_cut_short(self):
+        import http.client
+
+        outer = self
+
+        class Truncated(outer._FakeHttpResponse):
+            def read(self):
+                raise http.client.IncompleteRead(b"<rss", 100)
+
+        recs, err = self._harvest_with_failing_paged_probe(lambda url: Truncated(b"", url))
+        self.assertEqual([r["id"] for r in recs], ["waf-1"])
+        self.assertIn("IncompleteRead", err)
+
     def test_prefilter_warns_on_potential_feed_gap(self):
         state_file = os.path.join(self.tmp.name, "s_gap.json")
         prof_file = os.path.join(self.tmp.name, "p_gap.json")

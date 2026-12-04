@@ -20,6 +20,7 @@ import contextlib
 import datetime as dt
 import email.utils
 import hashlib
+import http.client
 import ipaddress
 import json
 import os
@@ -870,12 +871,16 @@ def cmd_harvest(args):
             # unknown query (403, 429, 5xx after retries) or answers with something that is
             # not a feed (an HTML soft-404) ends pagination with a warning and keeps the pages
             # already fetched. fetch_url_with_headers and parse_feed_xml report failure through
-            # die(), which raises SystemExit.
+            # die(), which raises SystemExit; http.client errors that are not OSError (a
+            # malformed status line, a body cut short) escape it and are caught here too.
             try:
                 content, _ = fetch_url_with_headers(paged_url, ua, allow_not_found=True)
                 page_records = parse_feed_xml(content) if content is not None else []
-            except SystemExit as e:
-                reason = str(e.code).removeprefix("changelog-radar: ")
+            except (SystemExit, http.client.HTTPException) as e:
+                if isinstance(e, SystemExit):
+                    reason = str(e.code).removeprefix("changelog-radar: ")
+                else:
+                    reason = f"{type(e).__name__}: {e}"
                 print(
                     f"changelog-radar: warning: stopped ?paged= probing at {paged_url} ({reason}); "
                     f"keeping {len(all_records)} records from earlier pages",
