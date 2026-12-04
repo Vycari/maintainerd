@@ -112,6 +112,7 @@ python3 "${CLAUDE_PLUGIN_ROOT}/scripts/changelog-radar.py" prefilter \
 ```
 
 **Never label a command failure as a quiet day.** If `mark`, `harvest`, or `prefilter` exits non-zero, report the failure and stop.
+If `harvest` or `prefilter` emits a pagination or potential-feed-gap warning on stderr, include that caveat in your run report (never report an unwarned cut as complete coverage).
 If `<runDir>/survivors.json` is empty `[]` after a successful harvest, remove `<runDir>` (`rm -rf "<runDir>"`), report that no new relevant updates were found since the last run, and stop.
 
 ### 3. Evaluate each survivor for concrete repo impact

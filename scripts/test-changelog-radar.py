@@ -1098,6 +1098,25 @@ with cr.locked_state(r'{state_file}'):
             st = json.load(f)
         self.assertEqual(len(st["recentIds"]), 500)
 
+    class _FakeHttpResponse:
+        def __init__(self, body, url):
+            self._body = body
+            self._url = url
+            self.status = 200
+            self.headers = {}
+
+        def read(self):
+            return self._body
+
+        def geturl(self):
+            return self._url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
     def test_harvest_follows_next_pagination(self):
         sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
         import importlib
@@ -1126,31 +1145,12 @@ with cr.locked_state(r'{state_file}'):
   </entry>
 </feed>"""
 
-        class _FakeResp:
-            def __init__(self, body, url):
-                self._body = body
-                self._url = url
-                self.status = 200
-                self.headers = {}
-
-            def read(self):
-                return self._body
-
-            def geturl(self):
-                return self._url
-
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *a):
-                return False
-
         def fake_urlopen(req, timeout=30):
             url = req.full_url
             if url == "https://example.com/feed":
-                return _FakeResp(page1, url)
+                return self._FakeHttpResponse(page1, url)
             if url == "https://example.com/feed?page=2":
-                return _FakeResp(page2, url)
+                return self._FakeHttpResponse(page2, url)
             raise AssertionError(f"Unexpected URL {url}")
 
         buf = io.StringIO()
@@ -1159,6 +1159,85 @@ with cr.locked_state(r'{state_file}'):
                 cr.cmd_harvest(types.SimpleNamespace(feed="https://example.com/feed", cwd=self.tmp.name, user_agent=None))
         recs = json.loads(buf.getvalue())
         self.assertEqual([r["id"] for r in recs], ["p1-1", "p2-1"])
+
+    def test_harvest_wordpress_paged_query_pagination(self):
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        import types
+        import urllib.error
+        cr = importlib.import_module("changelog-radar")
+
+        page1 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>WP Feed</title>
+  <item><title>Post 1</title><link>https://example.com/1</link><guid>wp-1</guid><pubDate>Fri, 04 Dec 2026 10:00:00 +0000</pubDate><description>One</description></item>
+</channel></rss>"""
+        page2 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>WP Feed</title>
+  <item><title>Post 2</title><link>https://example.com/2</link><guid>wp-2</guid><pubDate>Tue, 01 Dec 2026 10:00:00 +0000</pubDate><description>Two</description></item>
+</channel></rss>"""
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com/feed/":
+                return self._FakeHttpResponse(page1, url)
+            if url == "https://example.com/feed/?paged=2":
+                return self._FakeHttpResponse(page2, url)
+            if url == "https://example.com/feed/?paged=3":
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+            raise AssertionError(f"Unexpected URL {url}")
+
+        buf = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with mock.patch("sys.stdout", buf):
+                cr.cmd_harvest(types.SimpleNamespace(feed="https://example.com/feed/", cwd=self.tmp.name, user_agent=None))
+        recs = json.loads(buf.getvalue())
+        self.assertEqual([r["id"] for r in recs], ["wp-1", "wp-2"])
+
+    def test_harvest_warns_when_feed_repeats_page_one_on_paged_2(self):
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        import types
+        cr = importlib.import_module("changelog-radar")
+
+        page1 = b"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Capped Feed</title>
+  <item><title>Post 1</title><link>https://example.com/1</link><guid>cap-1</guid><pubDate>Fri, 04 Dec 2026 10:00:00 +0000</pubDate><description>One</description></item>
+</channel></rss>"""
+
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=lambda req, timeout=30: self._FakeHttpResponse(page1, req.full_url)):
+            with mock.patch("sys.stdout", out_buf), mock.patch("sys.stderr", err_buf):
+                cr.cmd_harvest(types.SimpleNamespace(feed="https://example.com/feed/", cwd=self.tmp.name, user_agent=None))
+        recs = json.loads(out_buf.getvalue())
+        self.assertEqual([r["id"] for r in recs], ["cap-1"])
+        self.assertIn("repeated page 1 on ?paged=2", err_buf.getvalue())
+
+    def test_prefilter_warns_on_potential_feed_gap(self):
+        state_file = os.path.join(self.tmp.name, "s_gap.json")
+        prof_file = os.path.join(self.tmp.name, "p_gap.json")
+        rec_file = os.path.join(self.tmp.name, "r_gap.json")
+        with open(state_file, "w") as f:
+            json.dump({
+                "version": 1,
+                "highWater": {"publishedDate": "2026-10-01T00:00:00Z"},
+                "recentIds": ["seen-old-id"],
+            }, f)
+        with open(prof_file, "w") as f:
+            json.dump({"technologies": [], "terms": ["actions"]}, f)
+        with open(rec_file, "w") as f:
+            json.dump([{
+                "id": "new-1",
+                "title": "GitHub Actions Update",
+                "link": "https://example.com/new-1",
+                "published": "2026-10-10T00:00:00Z",
+                "categories": ["actions"],
+                "summary": "Update",
+            }], f)
+
+        proc = run_script(["prefilter", "--profile", prof_file, "--input", rec_file, "--state", state_file])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("potential feed gap", proc.stderr)
 
     def test_resolve_feed_url_fails_loudly_on_invalid_config(self):
         d = self.tmp.name

@@ -307,7 +307,15 @@ def _parse_link_next(link_header):
     return None
 
 
-def fetch_url_with_headers(url, ua):
+def _with_query_param(url, key, value):
+    """Return url with query parameter key set to str(value)."""
+    parts = urllib.parse.urlsplit(url)
+    query = [(k, v) for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True) if k != key]
+    query.append((key, str(value)))
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, urllib.parse.urlencode(query), parts.fragment))
+
+
+def fetch_url_with_headers(url, ua, allow_not_found=False):
     """Validate URL and fetch bytes + response headers with retries on transient errors."""
     validate_feed_url(url)
     for attempt in range(len(BACKOFF) + 1):
@@ -327,6 +335,8 @@ def fetch_url_with_headers(url, ua):
                 headers = {k.lower(): v for k, v in resp.headers.items()} if getattr(resp, "headers", None) else {}
                 return resp.read(), headers
         except urllib.error.HTTPError as e:
+            if allow_not_found and e.code in (400, 404, 410):
+                return None, {}
             if e.code not in (429, 500, 502, 503, 504) or attempt == len(BACKOFF):
                 die(f"fetch failed for {url}: HTTP {e.code}")
             time_delay = BACKOFF[attempt]
@@ -713,6 +723,19 @@ def prefilter(records, profile, state=None, feed_url=None, max_count=None, retur
     pending_ids = {p["id"] for p in pending_records}
 
     # Merge harvested records with pending records not yet seen
+    harvest_dts = [parse_iso_dt(r["published"]) for r in records if r.get("published")]
+    harvest_dts = [d for d in harvest_dts if d is not None]
+    if hw_dt is not None and harvest_dts:
+        oldest_harvest_dt = min(harvest_dts)
+        has_seen_overlap = any(r.get("id") in recent_ids for r in records)
+        if oldest_harvest_dt > hw_dt and not has_seen_overlap:
+            print(
+                f"changelog-radar: warning: potential feed gap — oldest harvested entry "
+                f"({oldest_harvest_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}) is newer than highWater "
+                f"({hw_dt.strftime('%Y-%m-%dT%H:%M:%SZ')}) with no seen-ID overlap",
+                file=sys.stderr,
+            )
+
     seen_in_batch = set()
     combined_records = []
     for r in records:
@@ -795,28 +818,74 @@ def cmd_profile(args):
     print(json.dumps(prof, indent=2))
 
 
+def _append_unique_records(all_records, seen_ids, page_records):
+    """Append records with unseen IDs and return the number of new records added."""
+    added = 0
+    for rec in page_records:
+        rid = rec.get("id")
+        if rid and rid in seen_ids:
+            continue
+        if rid:
+            seen_ids.add(rid)
+        all_records.append(rec)
+        added += 1
+    return added
+
+
 def cmd_harvest(args):
     feed_url = resolve_feed_url(args.feed, getattr(args, "cwd", "."))
     ua = args.user_agent or "maintainerd-changelog-radar/1.0"
     all_records = []
     seen_ids = set()
     visited_urls = set()
-    next_url = feed_url
 
-    for _ in range(MAX_FEED_PAGES):
-        if not next_url or next_url in visited_urls:
-            break
-        visited_urls.add(next_url)
-        content, headers = fetch_url_with_headers(next_url, ua)
-        page_records = parse_feed_xml(content)
-        for rec in page_records:
-            rid = rec.get("id")
-            if rid and rid in seen_ids:
-                continue
-            if rid:
-                seen_ids.add(rid)
-            all_records.append(rec)
-        next_url = extract_next_feed_url(content, next_url, headers)
+    # Fetch page 1 (fail-closed on any HTTP or XML error)
+    visited_urls.add(feed_url)
+    content, headers = fetch_url_with_headers(feed_url, ua)
+    _append_unique_records(all_records, seen_ids, parse_feed_xml(content))
+    next_url = extract_next_feed_url(content, feed_url, headers)
+
+    if next_url:
+        # Follow explicit rel='next' links (HTTP Link header or XML <link rel="next">)
+        for _ in range(MAX_FEED_PAGES - 1):
+            if not next_url or next_url in visited_urls:
+                break
+            visited_urls.add(next_url)
+            content, headers = fetch_url_with_headers(next_url, ua)
+            _append_unique_records(all_records, seen_ids, parse_feed_xml(content))
+            next_url = extract_next_feed_url(content, next_url, headers)
+        if next_url and next_url not in visited_urls:
+            print(
+                f"changelog-radar: warning: reached MAX_FEED_PAGES ({MAX_FEED_PAGES}); older feed pages were not fetched",
+                file=sys.stderr,
+            )
+    elif all_records:
+        # Probe WordPress-style ?paged=N query pagination when no explicit rel='next' link exists
+        for page_num in range(2, MAX_FEED_PAGES + 1):
+            paged_url = _with_query_param(feed_url, "paged", page_num)
+            if paged_url in visited_urls:
+                break
+            visited_urls.add(paged_url)
+            content, _ = fetch_url_with_headers(paged_url, ua, allow_not_found=True)
+            if content is None:
+                break
+            page_records = parse_feed_xml(content)
+            if not page_records:
+                break
+            added = _append_unique_records(all_records, seen_ids, page_records)
+            if added == 0:
+                if page_num == 2:
+                    print(
+                        f"changelog-radar: warning: {feed_url} repeated page 1 on ?paged=2; "
+                        f"feed appears capped at {len(all_records)} records",
+                        file=sys.stderr,
+                    )
+                break
+        else:
+            print(
+                f"changelog-radar: warning: reached MAX_FEED_PAGES ({MAX_FEED_PAGES}); older feed pages were not fetched",
+                file=sys.stderr,
+            )
 
     print(json.dumps(all_records, indent=2))
 
