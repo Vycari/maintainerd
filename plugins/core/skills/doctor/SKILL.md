@@ -397,10 +397,15 @@ high-frequency workflows on a busy repo push a low-frequency scheduled workflow 
 # <workflow> is the validated filename from 13a (default: ci.yml).
 # If coverage.workflow is absent and ci.yml does not exist (404), fall back to resolving the
 # workflow id whose .name == "ci" via repos/<config.repo>/actions/workflows.
-gh api "repos/<config.repo>/actions/workflows/<workflow>/runs?branch=<config.defaultBranch>&per_page=10" \
+# When coverage.cadence is "scheduled", append &event=schedule so manual workflow_dispatch runs
+# neither mask a stalled cron schedule nor falsely fail artifact checks on a dispatch that skips
+# coverage. Keep the unfiltered query when coverage.cadence is "required".
+event_filter=""
+if [ "$cadence" = "scheduled" ]; then event_filter="&event=schedule"; fi
+gh api "repos/<config.repo>/actions/workflows/<workflow>/runs?branch=<config.defaultBranch>${event_filter}&per_page=10" \
   --jq '[.workflow_runs[]]
         | sort_by([.run_number, .run_attempt]) | last
-        | {id, run_number, run_attempt, status, conclusion, created_at, head_sha, html_url}'
+        | {id, run_number, run_attempt, event, status, conclusion, created_at, head_sha, html_url}'
 gh run download <id> --repo <config.repo> --name coverage --dir "$tmp"
 jq -r '.percent' "$tmp/coverage-summary.json"
 ```
@@ -408,7 +413,9 @@ jq -r '.percent' "$tmp/coverage-summary.json"
 **Latest means latest, and a rerun of the same commit is newer than the original.** Sort by
 `run_number` and then `run_attempt`, and take the last — never `--status success`, never the newest
 green. A stale green run is exactly the run that hides the regression this check exists to catch, so
-falling back to one turns the check into a rubber stamp.
+falling back to one turns the check into a rubber stamp. For `"scheduled"` cadence, scoping the
+query to `event=schedule` ensures the staleness window and artifact check measure the actual
+scheduled runs rather than unrelated manual `workflow_dispatch` runs.
 
 - `percent` ≥ `floor` → **PASS**. If `percent` floored to a whole number is **greater** than
   `coverage.floor`, append the suggestion: "measured <n>%, floor <m>% — consider raising the floor to
