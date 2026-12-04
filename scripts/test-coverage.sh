@@ -359,6 +359,12 @@ run "$d" "$CHECK"
 expect_status "a config that is not an object: fails with a finding" 1 "$status" "$output"
 rm -rf "$d"
 
+d="$(mkrepo 80 91.5)"
+printf '{"coverage":{"floor":80,"floorCommit":"9f2c1ab","workflow":"coverage.yml","cadence":"scheduled"}}\n' > "$d/.claude/maintainerd.json"
+run "$d" "$CHECK"
+expect_status "config with coverage.workflow and coverage.cadence: passes" 0 "$status" "$output"
+rm -rf "$d"
+
 d="$(scratch)"
 echo '[1, 2, 3]' > "$d/coverage.json"
 run "$d" "$ADAPT" --input coverage.json

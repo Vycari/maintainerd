@@ -304,45 +304,62 @@ against it, so every build fails). `coverage.floorCommit` present and resolvable
 (`git cat-file -e <sha>^{commit}`) → else **WARN**: the number is still enforced, but nothing records
 what it was measured against, so nobody can reproduce it.
 
+If `coverage.workflow` is present, it must be a plain workflow filename under `.github/workflows/`
+ending in `.yml` or `.yaml` (no `/` or `..`), and that file must exist → else **FAIL**. Default
+when absent: `ci.yml`. If `coverage.cadence` is present, it must be `"required"` or `"scheduled"`
+→ else **FAIL**. Default when absent: `"required"`.
+
 **b. CI enforces it.** The scaffolded gate is two things, and both must be present:
 
 ```bash
-grep -rl "coverage-check" .github/workflows/          # candidate workflows — then READ them
+# When coverage.workflow is set, inspect .github/workflows/<coverage.workflow> directly;
+# otherwise scan .github/workflows/ for candidate workflows — then READ them:
+grep -rl "coverage-check" .github/workflows/
 ls .claude/maintainerd/coverage-check.sh .claude/maintainerd/coverage-adapt.sh
 ```
 
 **The grep only narrows the search; it never settles the question.** `coverage-check` appearing
 somewhere in a workflow file is not evidence that anything runs it — the match can be in a `#`
 comment, in a job gated `if: false`, in a workflow triggered only by `workflow_dispatch`, or in a
-step whose own `if:` never holds on the default branch. Read the matching files and confirm all
-four before calling it enforced:
+step whose own `if:` never holds on the expected trigger. Read the matching file(s) (specifically
+`.github/workflows/<coverage.workflow>` when `coverage.workflow` is set) and confirm all four
+before calling it enforced:
 
 1. the match is a **`run:` step**, not a comment or a string in some other key;
-2. its **job** isn't disabled — no `if: false`, and the job is reachable from the workflow's
-   `on:` triggers for pushes to the default branch;
-3. the **step** carries no `if:` that excludes those pushes, and no `continue-on-error: true`,
+2. its **job** isn't disabled — no `if: false`, and:
+   - when `coverage.cadence` is `"required"` (or absent): the job is reachable from the workflow's
+     `on:` triggers for merges or pushes to the default branch (`push` and/or `merge_group`);
+   - when `coverage.cadence` is `"scheduled"`: the workflow carries a `schedule:` (`cron:`) trigger
+     and the job is reachable on `schedule` (a `workflow_dispatch`-only workflow still fails,
+     because nothing runs it automatically);
+3. the **step** carries no `if:` that excludes those runs, and no `continue-on-error: true`,
    which turns the gate into a notification;
-4. the **job that contains the step** is a required check — a gate nobody must pass is advice.
-   Required checks are named per *job*, not per workflow, so "this workflow has a required job in
-   it" proves nothing: a workflow whose `build` job is required and whose `coverage` job is not
-   will merge a red coverage job all day. Match the containing job's check-run name against the
-   required contexts:
+4. **branch-protection enforcement** (depends on `coverage.cadence`):
+   - when `coverage.cadence` is `"required"` (or absent): the **job that contains the step** is a
+     required check — a gate nobody must pass is advice. Required checks are named per *job*, not
+     per workflow, so "this workflow has a required job in it" proves nothing: a workflow whose
+     `build` job is required and whose `coverage` job is not will merge a red coverage job all day.
+     Match the containing job's check-run name against the required contexts:
 
-   ```bash
-   gh api "repos/<config.repo>/branches/<config.defaultBranch>/protection/required_status_checks" \
-     --jq '.contexts[]'
-   # ...and, where the repo uses rulesets instead:
-   gh api "repos/<config.repo>/rulesets?includes_parents=true"
-   ```
+     ```bash
+     gh api "repos/<config.repo>/branches/<config.defaultBranch>/protection/required_status_checks" \
+       --jq '.contexts[]'
+     # ...and, where the repo uses rulesets instead:
+     gh api "repos/<config.repo>/rulesets?includes_parents=true"
+     ```
 
-   The context is the job's `name:` if it has one, else its key in `jobs:`; a matrix job appears
-   once per combination as `<name> (<values>)`, so requiring only some combinations leaves the rest
-   advisory. A job that reaches the gate through a reusable workflow (`uses:`) reports under the
-   *calling* job's name — read that, not the callee's.
+     The context is the job's `name:` if it has one, else its key in `jobs:`; a matrix job appears
+     once per combination as `<name> (<values>)`, so requiring only some combinations leaves the
+     rest advisory. A job that reaches the gate through a reusable workflow (`uses:`) reports under
+     the *calling* job's name — read that, not the callee's.
 
-   Protection is readable only with admin on many repos, and rulesets can grant the requirement
-   from an org-level parent. When either read fails, say **couldn't verify** for this criterion and
-   report the other three; don't assume enforcement, and don't call it a failure either.
+     Protection is readable only with admin on many repos, and rulesets can grant the requirement
+     from an org-level parent. When either read fails, say **couldn't verify** for this criterion
+     and report the other three; don't assume enforcement, and don't call it a failure either.
+   - when `coverage.cadence` is `"scheduled"`: skip the required-check lookup (a scheduled workflow
+     cannot be a branch-protection context), and state explicitly in the report that coverage is
+     enforced on a **schedule** via `<workflow>` rather than as a per-merge required gate — never
+     silently report a scheduled check as a merge gate.
 
 **b2. The vendored scripts are current.** Each canonical coverage script carries a
 `# maintainerd-core: <version>` stamp, rewritten by the release tooling, so a copy's stamp says which
@@ -369,13 +386,16 @@ script is the same severity, since the step errors on every run. Fix for the mis
 `/bootstrap --adopt`, which writes the scripts and prints the workflow snippet.
 
 **c. The default branch is above its own floor.** Read the `coverage` artifact from the **latest**
-`ci` run on the default branch:
+run of the configured coverage workflow (`coverage.workflow`, default `ci.yml`) on the default
+branch:
 
 ```bash
+# Default (coverage.workflow absent): match .name == "ci" or (.path | endswith("/ci.yml")).
+# When coverage.workflow is set (e.g. "coverage.yml"): match (.path | endswith("/<workflow>")).
 gh api "repos/<config.repo>/actions/runs?branch=<config.defaultBranch>&per_page=100" \
   --jq '[.workflow_runs[] | select(.name == "ci" or (.path | endswith("/ci.yml")))]
         | sort_by([.run_number, .run_attempt]) | last
-        | {id, run_number, run_attempt, status, conclusion, head_sha, html_url}'
+        | {id, run_number, run_attempt, status, conclusion, created_at, head_sha, html_url}'
 gh run download <id> --repo <config.repo> --name coverage --dir "$tmp"
 jq -r '.percent' "$tmp/coverage-summary.json"
 ```
@@ -389,18 +409,22 @@ falling back to one turns the check into a rubber stamp.
   `coverage.floor`, append the suggestion: "measured <n>%, floor <m>% — consider raising the floor to
   <n> in `.claude/maintainerd.json`". **Suggest it; never apply it.** doctor is report-only, and a
   ratchet that tightens itself turns the next unrelated red build into a mystery.
+  - When `coverage.cadence` is `"scheduled"` and the latest run's `created_at` is more than 48 hours
+    old → **WARN** naming the run's age and URL (scheduled workflows can stop firing or be
+    auto-disabled after repo inactivity, so a week-old green run is not current coverage).
 - `percent` < `floor` → **FAIL**: "the default branch is below its own floor" — naming both numbers
   and the run URL.
 - The latest run **failed or was cancelled** → **FAIL** in its own words: "the default branch's
-  latest `ci` run is red — coverage is unknown, and the run before it doesn't answer for this
-  commit." Report the run URL. Don't reach back for an older run to salvage a number.
+  latest `<workflow>` run is red — coverage is unknown, and the run before it doesn't answer for
+  this commit." Report the run URL. Don't reach back for an older run to salvage a number.
 - The latest run has **no `coverage` artifact** → **FAIL**: "CI is not producing the coverage
   summary" — the upload step is missing, or the coverage command failed before writing one.
 - The latest run is still `in_progress`/`queued` → **couldn't verify**, not a FAIL and not a PASS.
   It will have an answer in a few minutes.
 - The artifact has **expired** (`gh run download` reports it gone on an old run) → **couldn't
   verify**, naming the run's age. Expiry is a retention setting, not a coverage problem.
-- No `ci` run on the default branch at all → **WARN**: nothing has enforced the floor yet.
+- No run of `<workflow>` on the default branch at all → **WARN**: nothing has enforced the floor
+  yet.
 
 **d. The floor has never been lowered.** The ratchet direction can't be seen at `HEAD` — a lowered
 floor looks exactly like a floor. Check it against history:
