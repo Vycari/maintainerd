@@ -20,11 +20,14 @@ import contextlib
 import datetime as dt
 import email.utils
 import hashlib
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -46,6 +49,9 @@ DEFAULT_STATE_DIR = "planning/changelog-radar"
 RECENT_IDS_KEEP = 500
 LOOKBACK_DAYS = 30
 BACKOFF = [5, 15, 30]
+MAX_FEED_PAGES = 10
+FUTURE_SKEW_HOURS = 24
+_ORIG_URLOPEN = urllib.request.urlopen
 
 WORD = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
 STOPWORDS = frozenset({
@@ -65,6 +71,11 @@ COMMAND_STOPWORDS = STOPWORDS | {
 
 def die(msg):
     sys.exit(f"changelog-radar: {msg}")
+
+
+def utc_now():
+    """Return current UTC datetime."""
+    return dt.datetime.now(dt.timezone.utc)
 
 
 def parse_rfc822_or_iso(date_str):
@@ -224,29 +235,141 @@ def save_state(path, state):
 # ── harvest ──────────────────────────────────────────────────────────────────────────────
 
 
-def fetch_url(url, ua):
-    """Fetch URL with retries on transient errors."""
+def _is_disallowed_ip(ip):
+    """Return True if ip is non-public (loopback, private, link-local, reserved, multicast, unspecified)."""
+    if getattr(ip, "ipv4_mapped", None) is not None:
+        ip = ip.ipv4_mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def validate_feed_url(url):
+    """Ensure feed URL uses http/https and does not target non-public or loopback hosts."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        die(f"unsupported scheme {parsed.scheme!r} for feed URL {url}")
+    host = parsed.hostname
+    if not host:
+        die(f"missing host in feed URL {url}")
+    host_lower = host.lower().rstrip(".")
+    if host_lower in ("localhost", "ip6-localhost") or host_lower.endswith((".localhost", ".local", ".internal")):
+        die(f"refusing non-public feed host {host!r}")
+    try:
+        ip = ipaddress.ip_address(host_lower)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if _is_disallowed_ip(ip):
+            die(f"refusing non-public feed IP {host!r}")
+        return
+    try:
+        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        infos = []
+    for info in infos:
+        addr = info[4][0].split("%", 1)[0]
+        try:
+            rip = ipaddress.ip_address(addr)
+        except ValueError:
+            continue
+        if _is_disallowed_ip(rip):
+            die(f"refusing feed host {host!r} resolving to non-public IP {addr}")
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Validate redirect targets so HTTP redirects cannot reach loopback or private networks."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        validate_feed_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _parse_link_next(link_header):
+    """Extract rel='next' URL from an HTTP Link header, if present."""
+    if not link_header:
+        return None
+    for part in link_header.split(","):
+        sections = [s.strip() for s in part.split(";")]
+        if not sections or not (sections[0].startswith("<") and sections[0].endswith(">")):
+            continue
+        target = sections[0][1:-1].strip()
+        for param in sections[1:]:
+            if param.lower() in ('rel="next"', "rel=next", "rel='next'"):
+                return target
+    return None
+
+
+def fetch_url_with_headers(url, ua):
+    """Validate URL and fetch bytes + response headers with retries on transient errors."""
+    validate_feed_url(url)
     for attempt in range(len(BACKOFF) + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": ua})
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            if urllib.request.urlopen is not _ORIG_URLOPEN:
+                resp_ctx = urllib.request.urlopen(req, timeout=30)
+            else:
+                opener = urllib.request.build_opener(_SafeRedirectHandler())
+                resp_ctx = opener.open(req, timeout=30)
+            with resp_ctx as resp:
                 if resp.status != 200:
                     die(f"fetch failed for {url}: HTTP {resp.status}")
-                return resp.read()
+                final_url = getattr(resp, "geturl", lambda: url)()
+                if final_url:
+                    validate_feed_url(final_url)
+                headers = {k.lower(): v for k, v in resp.headers.items()} if getattr(resp, "headers", None) else {}
+                return resp.read(), headers
         except urllib.error.HTTPError as e:
             if e.code not in (429, 500, 502, 503, 504) or attempt == len(BACKOFF):
                 die(f"fetch failed for {url}: HTTP {e.code}")
             time_delay = BACKOFF[attempt]
             print(f"HTTP {e.code} from {url}; retrying in {time_delay}s", file=sys.stderr)
-            import time
             time.sleep(time_delay)
         except (urllib.error.URLError, OSError) as e:
             if attempt == len(BACKOFF):
                 die(f"network error fetching {url}: {e}")
             time_delay = BACKOFF[attempt]
             print(f"network error ({e}); retrying in {time_delay}s", file=sys.stderr)
-            import time
             time.sleep(time_delay)
+
+
+def fetch_url(url, ua):
+    """Fetch URL with retries on transient errors."""
+    body, _ = fetch_url_with_headers(url, ua)
+    return body
+
+
+def extract_next_feed_url(content_bytes, base_url, headers=None):
+    """Return the next-page URL from HTTP Link header or top-level XML rel='next' link."""
+    if headers:
+        hdr_next = _parse_link_next(headers.get("link"))
+        if hdr_next:
+            return urllib.parse.urljoin(base_url, hdr_next)
+    try:
+        root = ET.fromstring(content_bytes)
+    except ET.ParseError:
+        return None
+    root_tag = root.tag.split("}", 1)[1] if "}" in root.tag else root.tag
+    containers = [root]
+    if root_tag == "rss":
+        channel = root.find("channel")
+        if channel is not None:
+            containers = [channel]
+    for container in containers:
+        for child in container:
+            local = child.tag.split("}", 1)[1] if "}" in child.tag else child.tag
+            if local == "link" and child.attrib.get("rel", "").strip().lower() == "next":
+                href = child.attrib.get("href", "").strip()
+                if href:
+                    return urllib.parse.urljoin(base_url, href)
+    return None
 
 
 def parse_feed_xml(content_bytes):
@@ -270,7 +393,7 @@ def parse_feed_xml(content_bytes):
     if channel is not None or root_tag == "rss":
         items = root.findall(".//item")
         for it in items:
-            title = it.findtext("title", default="").strip()
+            title = clean_html(extract_xhtml_text(it.find("title")))
             link = it.findtext("link", default="").strip()
             guid = it.findtext("guid", default="").strip() or link
             pub_date = parse_rfc822_or_iso(it.findtext("pubDate", default=""))
@@ -293,7 +416,7 @@ def parse_feed_xml(content_bytes):
         ns = root.tag.split("}")[0] + "}"
     entries = root.findall(f".//{ns}entry")
     for entry in entries:
-        title = entry.findtext(f"{ns}title", default="").strip()
+        title = clean_html(extract_xhtml_text(entry.find(f"{ns}title")))
         link = get_atom_link(entry, ns)
         entry_id = entry.findtext(f"{ns}id", default="").strip() or link
         pub_date = parse_rfc822_or_iso(
@@ -450,9 +573,22 @@ def build_profile(cwd, config):
     terms.update(always_relevant)
 
     # Explicit extra interests from config
-    extra_interests = config.get("changelogRadar", {}).get("interests", [])
+    cr_cfg = config.get("changelogRadar")
+    if cr_cfg is None:
+        cr_cfg = {}
+    elif not isinstance(cr_cfg, dict):
+        die("config 'changelogRadar' must be an object")
+    extra_interests = cr_cfg.get("interests")
+    if extra_interests is None:
+        extra_interests = []
+    elif not isinstance(extra_interests, list):
+        die("config 'changelogRadar.interests' must be a list of strings")
     for it in extra_interests:
-        terms.add(it.lower())
+        if not isinstance(it, str):
+            die("config 'changelogRadar.interests' entries must be strings")
+        term = it.strip().lower()
+        if len(term) >= 2:
+            terms.add(term)
 
     return {
         "technologies": sorted(technologies),
@@ -498,16 +634,24 @@ def resolve_feed_url(feed=None, cwd="."):
         if os.path.exists(cfg_path):
             try:
                 cfg = read_json_file(cfg_path)
-                f = cfg.get("changelogRadar", {}).get("feed")
-                if f:
-                    return f
-            except Exception:
-                pass
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+                die(f"cannot read {cfg_path}: {e}")
+            if not isinstance(cfg, dict):
+                die(f"{cfg_path} must contain a JSON object")
+            cr_cfg = cfg.get("changelogRadar")
+            if cr_cfg is not None:
+                if not isinstance(cr_cfg, dict):
+                    die(f"{cfg_path}: 'changelogRadar' must be an object")
+                f = cr_cfg.get("feed")
+                if f is not None:
+                    if not isinstance(f, str) or not f.strip():
+                        die(f"{cfg_path}: 'changelogRadar.feed' must be a non-empty string")
+                    return f.strip()
     return DEFAULT_FEED
 
 
 def get_feed_state(state, feed_url):
-    """Retrieve highWater, recentIds, and pending candidates for feed_url from state.
+    """Retrieve highWater, recentIds, pending, and profileTerms for feed_url from state.
 
     Supports:
     - Multi-feed tracking via state["feeds"][feed_url]
@@ -518,7 +662,7 @@ def get_feed_state(state, feed_url):
     returns an empty state (resetting the high-water mark, seen IDs, and pending).
     """
     if not state:
-        return {"highWater": {"publishedDate": None}, "recentIds": [], "pending": []}
+        return {"highWater": {"publishedDate": None}, "recentIds": [], "pending": [], "profileTerms": None}
 
     feeds = state.get("feeds")
     if isinstance(feeds, dict) and feed_url in feeds:
@@ -527,16 +671,18 @@ def get_feed_state(state, feed_url):
             "highWater": entry.get("highWater") or {"publishedDate": None},
             "recentIds": list(entry.get("recentIds") or []),
             "pending": list(entry.get("pending") or []),
+            "profileTerms": entry.get("profileTerms"),
         }
 
     saved_feed = state.get("feed")
     if saved_feed and feed_url and saved_feed != feed_url:
-        return {"highWater": {"publishedDate": None}, "recentIds": [], "pending": []}
+        return {"highWater": {"publishedDate": None}, "recentIds": [], "pending": [], "profileTerms": None}
 
     return {
         "highWater": state.get("highWater") or {"publishedDate": None},
         "recentIds": list(state.get("recentIds") or []),
         "pending": list(state.get("pending") or []),
+        "profileTerms": state.get("profileTerms"),
     }
 
 
@@ -558,6 +704,10 @@ def prefilter(records, profile, state=None, feed_url=None, max_count=None, retur
     recent_ids = set(feed_state.get("recentIds", []))
     high_water = feed_state.get("highWater", {}).get("publishedDate")
     hw_dt = parse_iso_dt(high_water) if high_water else None
+    if hw_dt is not None:
+        now_dt = utc_now()
+        if hw_dt > now_dt:
+            hw_dt = now_dt
 
     pending_records = [p for p in feed_state.get("pending", []) if p.get("id") and p["id"] not in recent_ids]
     pending_ids = {p["id"] for p in pending_records}
@@ -575,6 +725,8 @@ def prefilter(records, profile, state=None, feed_url=None, max_count=None, retur
             combined_records.append(p)
 
     profile_terms = set(profile.get("terms", []))
+    prev_terms = feed_state.get("profileTerms")
+    new_terms = profile_terms - set(prev_terms) if isinstance(prev_terms, list) else set()
 
     candidates = []
     for r in combined_records:
@@ -584,11 +736,12 @@ def prefilter(records, profile, state=None, feed_url=None, max_count=None, retur
             continue
 
         # Drop historical records older than the lookback window relative to high-water mark,
-        # UNLESS the record is currently in pending (overflow from a previous run).
+        # UNLESS the record is in pending OR matches newly added profile terms.
         if rid not in pending_ids and hw_dt and r.get("published"):
             pub_dt = parse_iso_dt(r["published"])
             if pub_dt and (hw_dt - pub_dt).total_seconds() > LOOKBACK_DAYS * 86400:
-                continue
+                if not (new_terms and "title" in r and score_record(r, new_terms)[0] > 0):
+                    continue
 
         if "title" in r:
             score, matched = score_record(r, profile_terms)
@@ -645,9 +798,27 @@ def cmd_profile(args):
 def cmd_harvest(args):
     feed_url = resolve_feed_url(args.feed, getattr(args, "cwd", "."))
     ua = args.user_agent or "maintainerd-changelog-radar/1.0"
-    content = fetch_url(feed_url, ua)
-    records = parse_feed_xml(content)
-    print(json.dumps(records, indent=2))
+    all_records = []
+    seen_ids = set()
+    visited_urls = set()
+    next_url = feed_url
+
+    for _ in range(MAX_FEED_PAGES):
+        if not next_url or next_url in visited_urls:
+            break
+        visited_urls.add(next_url)
+        content, headers = fetch_url_with_headers(next_url, ua)
+        page_records = parse_feed_xml(content)
+        for rec in page_records:
+            rid = rec.get("id")
+            if rid and rid in seen_ids:
+                continue
+            if rid:
+                seen_ids.add(rid)
+            all_records.append(rec)
+        next_url = extract_next_feed_url(content, next_url, headers)
+
+    print(json.dumps(all_records, indent=2))
 
 
 def cmd_prefilter(args):
@@ -706,6 +877,15 @@ def cmd_advance(args):
             except Exception as e:
                 die(f"cannot read pending file {args.pending}: {e}")
 
+    profile_terms = None
+    if getattr(args, "profile", None):
+        try:
+            prof_data = read_json_file(args.profile)
+        except Exception as e:
+            die(f"cannot read profile file {args.profile}: {e}")
+        if isinstance(prof_data, dict) and isinstance(prof_data.get("terms"), list):
+            profile_terms = sorted({str(t) for t in prof_data["terms"]})
+
     with locked_state(state_path):
         state = load_state(state_path)
 
@@ -731,7 +911,11 @@ def cmd_advance(args):
             }
 
         seen_ids = list(feed_state.get("recentIds", []))
-        latest_date = current_mark
+        now_dt = utc_now()
+        skew_limit = now_dt + dt.timedelta(hours=FUTURE_SKEW_HOURS)
+        latest_dt = parse_iso_dt(current_mark) if current_mark else None
+        if latest_dt is not None and latest_dt > now_dt:
+            latest_dt = now_dt
         processed_ids = set()
 
         for it in items:
@@ -741,8 +925,23 @@ def cmd_advance(args):
                 if rid not in seen_ids:
                     seen_ids.insert(0, rid)
             pub = it.get("published")
-            if pub and (not latest_date or pub > latest_date):
-                latest_date = pub
+            pub_dt = parse_iso_dt(pub) if pub else None
+            if pub_dt is not None:
+                if pub_dt > skew_limit:
+                    print(
+                        f"changelog-radar: ignoring future-dated published timestamp {pub!r} for highWater",
+                        file=sys.stderr,
+                    )
+                    continue
+                bounded_dt = min(pub_dt, now_dt)
+                if latest_dt is None or bounded_dt > latest_dt:
+                    latest_dt = bounded_dt
+
+        latest_date = (
+            latest_dt.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if latest_dt is not None
+            else None
+        )
 
         # Update pending items:
         # Start with existing pending items, minus items processed in this run.
@@ -760,14 +959,32 @@ def cmd_advance(args):
         updated_pending = list(new_pending_map.values())[:RECENT_IDS_KEEP]
         trimmed_ids = seen_ids[:RECENT_IDS_KEEP]
 
+        if profile_terms is None:
+            profile_terms = feed_state.get("profileTerms")
+
         feed_record = {
             "highWater": {"publishedDate": latest_date},
             "recentIds": trimmed_ids,
             "pending": updated_pending,
         }
+        if isinstance(profile_terms, list):
+            feed_record["profileTerms"] = profile_terms
 
         if "feeds" not in state or not isinstance(state["feeds"], dict):
             state["feeds"] = {}
+
+        # Preserve single-feed history before switching top-level state to another feed (VR-8def2058)
+        old_feed = state.get("feed")
+        if old_feed and old_feed != feed_url and old_feed not in state["feeds"]:
+            old_entry = {
+                "highWater": state.get("highWater") or {"publishedDate": None},
+                "recentIds": list(state.get("recentIds") or []),
+                "pending": [sanitize_pending_entry(p) for p in (state.get("pending") or [])],
+            }
+            if isinstance(state.get("profileTerms"), list):
+                old_entry["profileTerms"] = state["profileTerms"]
+            state["feeds"][old_feed] = old_entry
+
         state["feeds"][feed_url] = feed_record
 
         # Mirror active feed at top-level for backwards compatibility
@@ -776,6 +993,10 @@ def cmd_advance(args):
         state["highWater"] = {"publishedDate": latest_date}
         state["recentIds"] = trimmed_ids
         state["pending"] = updated_pending
+        if isinstance(profile_terms, list):
+            state["profileTerms"] = profile_terms
+        else:
+            state.pop("profileTerms", None)
 
         save_state(state_path, state)
 
@@ -825,6 +1046,7 @@ def main():
     p_adv.add_argument("--state", required=True, help="State JSON file path")
     p_adv.add_argument("--input", default=None, help="JSON list of processed items (or stdin)")
     p_adv.add_argument("--pending", default=None, help="File containing pending/overflow candidate JSON records")
+    p_adv.add_argument("--profile", default=None, help="Optional profile JSON file to record active terms")
     p_adv.add_argument("--expected-mark", default=None, help="Expected high-water mark timestamp for compare-and-set")
     p_adv.add_argument("--feed", default=None, help="Feed URL (default: from config or GitHub changelog RSS)")
     p_adv.add_argument("--cwd", default=".", help="Repo working directory (to load config)")

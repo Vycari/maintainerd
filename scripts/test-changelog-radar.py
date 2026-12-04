@@ -11,6 +11,7 @@ Run:
   python3 scripts/test-changelog-radar.py
 """
 
+import io
 import json
 import os
 import subprocess
@@ -18,6 +19,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "plugins", "research", "scripts", "changelog-radar.py")
@@ -186,6 +188,31 @@ class FeedParsingTest(unittest.TestCase):
         self.assertEqual(len(records), 1)
         summary = records[0]["summary"]
         self.assertIn("GitHub Actions runner update in content body.", summary)
+
+    def test_atom_xhtml_title_preserved(self):
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        cr = importlib.import_module("changelog-radar")
+
+        atom_xhtml_title = """<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml">GitHub Actions <code>lockfiles</code></div>
+    </title>
+    <id>tag:blog,2026:xhtml-title</id>
+    <link rel="alternate" href="https://example.com/xhtml-title"/>
+    <published>2026-10-15T12:00:00Z</published>
+    <summary type="xhtml">
+      <div xmlns="http://www.w3.org/1999/xhtml"><p>Details about pinning.</p></div>
+    </summary>
+  </entry>
+</feed>
+"""
+        records = cr.parse_feed_xml(atom_xhtml_title.encode("utf-8"))
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["title"], "GitHub Actions lockfiles")
+        self.assertEqual(records[0]["summary"], "Details about pinning.")
 
 
 class ProfileAndPrefilterTest(unittest.TestCase):
@@ -1070,6 +1097,254 @@ with cr.locked_state(r'{state_file}'):
         with open(state_file) as f:
             st = json.load(f)
         self.assertEqual(len(st["recentIds"]), 500)
+
+    def test_harvest_follows_next_pagination(self):
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        import types
+        cr = importlib.import_module("changelog-radar")
+
+        page1 = b"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <link rel="next" href="https://example.com/feed?page=2"/>
+  <entry>
+    <title>Page 1 Entry</title>
+    <id>p1-1</id>
+    <link rel="alternate" href="https://example.com/p1"/>
+    <published>2026-10-16T12:00:00Z</published>
+    <summary>First page</summary>
+  </entry>
+</feed>"""
+        page2 = b"""<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Page 2 Entry</title>
+    <id>p2-1</id>
+    <link rel="alternate" href="https://example.com/p2"/>
+    <published>2026-10-10T12:00:00Z</published>
+    <summary>Second page</summary>
+  </entry>
+</feed>"""
+
+        class _FakeResp:
+            def __init__(self, body, url):
+                self._body = body
+                self._url = url
+                self.status = 200
+                self.headers = {}
+
+            def read(self):
+                return self._body
+
+            def geturl(self):
+                return self._url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=30):
+            url = req.full_url
+            if url == "https://example.com/feed":
+                return _FakeResp(page1, url)
+            if url == "https://example.com/feed?page=2":
+                return _FakeResp(page2, url)
+            raise AssertionError(f"Unexpected URL {url}")
+
+        buf = io.StringIO()
+        with mock.patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with mock.patch("sys.stdout", buf):
+                cr.cmd_harvest(types.SimpleNamespace(feed="https://example.com/feed", cwd=self.tmp.name, user_agent=None))
+        recs = json.loads(buf.getvalue())
+        self.assertEqual([r["id"] for r in recs], ["p1-1", "p2-1"])
+
+    def test_resolve_feed_url_fails_loudly_on_invalid_config(self):
+        d = self.tmp.name
+        claude_dir = os.path.join(d, ".claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        with open(os.path.join(claude_dir, "maintainerd.json"), "w") as f:
+            json.dump({"changelogRadar": "https://wrong-type.example/feed"}, f)
+
+        proc = run_script(["harvest", "--cwd", d])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must be an object", proc.stderr)
+
+    def test_non_list_interests_rejected(self):
+        d = self.tmp.name
+        claude_dir = os.path.join(d, ".claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        with open(os.path.join(claude_dir, "maintainerd.json"), "w") as f:
+            json.dump({"changelogRadar": {"interests": "runner"}}, f)
+
+        proc = run_script(["profile", "--cwd", d])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("must be a list", proc.stderr)
+
+    def test_fetch_url_blocks_unsupported_scheme_and_private_redirects(self):
+        sys.path.insert(0, os.path.join(ROOT, "plugins", "research", "scripts"))
+        import importlib
+        import urllib.request
+        cr = importlib.import_module("changelog-radar")
+
+        # file:// rejected
+        d = self.tmp.name
+        claude_dir = os.path.join(d, ".claude")
+        os.makedirs(claude_dir, exist_ok=True)
+        rss_path = os.path.join(d, "local.xml")
+        with open(rss_path, "w") as f:
+            f.write(SAMPLE_RSS)
+        with open(os.path.join(claude_dir, "maintainerd.json"), "w") as f:
+            json.dump({"changelogRadar": {"feed": f"file://{rss_path}"}}, f)
+
+        proc = run_script(["harvest", "--cwd", d])
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("unsupported scheme", proc.stderr)
+
+        # Direct loopback / link-local rejected
+        with self.assertRaises(SystemExit) as ctx1:
+            cr.validate_feed_url("http://127.0.0.1:8080/feed")
+        self.assertIn("non-public", str(ctx1.exception))
+
+        # Redirect to link-local metadata IP rejected
+        handler = cr._SafeRedirectHandler()
+        req = urllib.request.Request("https://example.com/feed")
+        with self.assertRaises(SystemExit) as ctx2:
+            handler.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/latest/meta-data/")
+        self.assertIn("non-public", str(ctx2.exception))
+
+    def test_future_dated_entry_does_not_pin_highwater(self):
+        state_file = os.path.join(self.tmp.name, "s_future.json")
+        with open(state_file, "w") as f:
+            json.dump({
+                "version": 1,
+                "highWater": {"publishedDate": "2026-10-10T00:00:00Z"},
+                "recentIds": [],
+            }, f)
+
+        future_item = {
+            "id": "future-1",
+            "title": "GitHub Actions Future Typo",
+            "link": "https://example.com/future",
+            "published": "2036-03-01T00:00:00Z",
+            "categories": ["actions"],
+            "summary": "Actions future date",
+        }
+        normal_item = {
+            "id": "normal-2",
+            "title": "GitHub Actions Normal Release",
+            "link": "https://example.com/normal",
+            "published": "2026-10-17T00:00:00Z",
+            "categories": ["actions"],
+            "summary": "Actions normal date",
+        }
+        in_file = os.path.join(self.tmp.name, "in_future.json")
+        rec_file = os.path.join(self.tmp.name, "rec_future.json")
+        prof_file = os.path.join(self.tmp.name, "prof_future.json")
+        with open(in_file, "w") as f:
+            json.dump([future_item], f)
+        with open(rec_file, "w") as f:
+            json.dump([future_item, normal_item], f)
+        with open(prof_file, "w") as f:
+            json.dump({"technologies": [], "terms": ["actions"]}, f)
+
+        proc_adv = run_script(["advance", "--state", state_file, "--input", in_file])
+        self.assertEqual(proc_adv.returncode, 0, proc_adv.stderr)
+
+        with open(state_file) as f:
+            st = json.load(f)
+        self.assertIn("future-1", st["recentIds"])
+        self.assertEqual(st["highWater"]["publishedDate"], "2026-10-10T00:00:00Z")
+
+        proc_pre = run_script(["prefilter", "--profile", prof_file, "--input", rec_file, "--state", state_file])
+        self.assertEqual(proc_pre.returncode, 0, proc_pre.stderr)
+        survivors = json.loads(proc_pre.stdout)
+        self.assertEqual([s["id"] for s in survivors], ["normal-2"])
+
+    def test_profile_expansion_surfaces_older_in_feed_matches(self):
+        state_file = os.path.join(self.tmp.name, "s_prof_exp.json")
+        prof1_file = os.path.join(self.tmp.name, "prof1.json")
+        prof2_file = os.path.join(self.tmp.name, "prof2.json")
+        adv_in = os.path.join(self.tmp.name, "adv_exp.json")
+        rec_file = os.path.join(self.tmp.name, "rec_exp.json")
+
+        with open(prof1_file, "w") as f:
+            json.dump({"technologies": [], "terms": ["actions"]}, f)
+        with open(prof2_file, "w") as f:
+            json.dump({"technologies": [], "terms": ["actions", "setup-uv"]}, f)
+        with open(adv_in, "w") as f:
+            json.dump([{"id": "act-1", "published": "2026-10-14T12:00:00Z"}], f)
+
+        proc_adv = run_script(["advance", "--state", state_file, "--input", adv_in, "--profile", prof1_file])
+        self.assertEqual(proc_adv.returncode, 0, proc_adv.stderr)
+
+        records = [
+            {
+                "id": "uv-old",
+                "title": "setup-uv now supports cache keys",
+                "link": "https://example.com/uv-old",
+                "published": "2026-09-05T00:00:00Z",  # 39 days before highWater, matches new term
+                "categories": [],
+                "summary": "Faster uv caching",
+            },
+            {
+                "id": "act-old",
+                "title": "GitHub Actions old item",
+                "link": "https://example.com/act-old",
+                "published": "2026-08-01T00:00:00Z",  # >30 days, only matches existing term
+                "categories": ["actions"],
+                "summary": "Old actions note",
+            },
+        ]
+        with open(rec_file, "w") as f:
+            json.dump(records, f)
+
+        proc_pre = run_script(["prefilter", "--profile", prof2_file, "--input", rec_file, "--state", state_file])
+        self.assertEqual(proc_pre.returncode, 0, proc_pre.stderr)
+        survivors = json.loads(proc_pre.stdout)
+        self.assertEqual([s["id"] for s in survivors], ["uv-old"])
+
+    def test_single_feed_state_preserved_when_switching_feeds(self):
+        state_file = os.path.join(self.tmp.name, "s_single_migrate.json")
+        feed_a = "https://feed-a.example/rss"
+        feed_b = "https://feed-b.example/rss"
+        with open(state_file, "w") as f:
+            json.dump({
+                "version": 1,
+                "feed": feed_a,
+                "highWater": {"publishedDate": "2026-10-10T00:00:00Z"},
+                "recentIds": ["a-1"],
+            }, f)
+
+        in_b = os.path.join(self.tmp.name, "in_b.json")
+        with open(in_b, "w") as f:
+            json.dump([{"id": "b-1", "published": "2026-10-15T00:00:00Z"}], f)
+
+        proc_adv = run_script(["advance", "--state", state_file, "--input", in_b, "--feed", feed_b, "--expected-mark", ""])
+        self.assertEqual(proc_adv.returncode, 0, proc_adv.stderr)
+
+        proc_mark = run_script(["mark", "--state", state_file, "--feed", feed_a])
+        self.assertEqual(proc_mark.returncode, 0, proc_mark.stderr)
+        self.assertEqual(proc_mark.stdout.strip(), "2026-10-10T00:00:00Z")
+
+        prof_file = os.path.join(self.tmp.name, "prof_mig.json")
+        rec_a_file = os.path.join(self.tmp.name, "rec_a_mig.json")
+        with open(prof_file, "w") as f:
+            json.dump({"technologies": [], "terms": ["actions"]}, f)
+        with open(rec_a_file, "w") as f:
+            json.dump([{
+                "id": "a-1",
+                "title": "GitHub Actions A1",
+                "link": "https://feed-a.example/a1",
+                "published": "2026-10-10T00:00:00Z",
+                "categories": ["actions"],
+                "summary": "Seen item",
+            }], f)
+
+        proc_pre = run_script(["prefilter", "--profile", prof_file, "--input", rec_a_file, "--state", state_file, "--feed", feed_a])
+        self.assertEqual(proc_pre.returncode, 0, proc_pre.stderr)
+        self.assertEqual(json.loads(proc_pre.stdout), [])
 
 
 if __name__ == "__main__":
