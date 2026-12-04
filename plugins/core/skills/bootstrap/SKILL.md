@@ -402,7 +402,9 @@ written. Start with `git worktree prune` so a worktree leaked by an earlier atte
 `git worktree add` fail on a path that no longer exists.
 
 Then **floor the percentage to a whole number** — `87.9` becomes `87`, never `88`. Rounding up
-invents a floor the repo has never actually met, and the first honest run fails. Write both keys:
+invents a floor the repo has never actually met, and the first honest run fails. Update `floor` and
+`floorCommit` inside `coverage` (preserving any existing optional keys such as `workflow` and
+`cadence` rather than overwriting the object):
 
 ```jsonc
 "coverage": { "floor": 87, "floorCommit": "<sha>" }

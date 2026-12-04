@@ -65,7 +65,9 @@ Read with whatever is convenient — the `Read` tool, or `jq` for a single value
   // Written by `bootstrap --adopt`, read by the CI gate and by doctor's check 13.
   "coverage": {
     "floor":       78,         // whole percent of LINE coverage CI must not drop below. Ratchet: may rise, never fall.
-    "floorCommit": "9f2c1ab"   // the default-branch commit the floor was measured on, so the number is traceable
+    "floorCommit": "9f2c1ab",  // the default-branch commit the floor was measured on, so the number is traceable
+    "workflow":    "ci.yml",   // optional; workflow filename under .github/workflows/ that runs the ratchet and uploads `coverage`. Default: "ci.yml"
+    "cadence":     "required"  // optional; "required" (default: required check on merges/pushes) or "scheduled" (cron `schedule:` workflow on the default branch)
   },
 
   // ── Paths ───────────────────────────────────────────────────────────────
@@ -413,9 +415,11 @@ Pointers to the markdown rule files. See [Guidelines files](#guidelines-files).
 
 - `coverage.*` *(optional; absent = the ratchet has not been adopted here)* — `floor`, the whole
   percent of line coverage CI refuses to drop below, and `floorCommit`, the default-branch commit it
-  was measured on. Both are written by `bootstrap --adopt`; nothing else may write them, and the
-  floor may only ever **rise**. The mechanism is in [The coverage ratchet](#the-coverage-ratchet)
-  below.
+  was measured on (both written by `bootstrap --adopt`, and the floor may only ever **rise**), plus
+  optional human-edited `workflow` (filename under `.github/workflows/`, default `"ci.yml"`) and
+  `cadence` (`"required"` default, or `"scheduled"` for a cron workflow). `bootstrap --adopt`
+  preserves existing `workflow`/`cadence` keys when raising `floor`. The mechanism is in
+  [The coverage ratchet](#the-coverage-ratchet) below.
 - `labels.*` — GitHub label names the skills apply. They must already exist in the repo (bootstrap
   offers to create them).
 - `audits.enabled` *(optional; default `false`)* — the per-repo opt-in for **scheduled** audits,
@@ -985,9 +989,37 @@ script and prints the `cp` command for one that has fallen behind. It never over
 ```
 
 The artifact name is load-bearing: `doctor` reads the `coverage` artifact from the latest
-default-branch run of the `ci` workflow to tell whether the branch is currently above its own floor.
-Uploading **before** the gate is what makes a failing run diagnosable — an artifact-less red run
-tells `doctor` only that something broke.
+default-branch run of the configured coverage workflow (`coverage.workflow`, defaulting to `ci.yml`)
+to tell whether the branch is currently above its own floor. Uploading **before** the gate is what
+makes a failing run diagnosable — an artifact-less red run tells `doctor` only that something broke.
+
+### Scheduled enforcement (`coverage.workflow` and `coverage.cadence`)
+
+By default (`coverage.cadence` absent or `"required"`, `coverage.workflow` absent or `"ci.yml"`),
+`doctor` requires `coverage-check.sh` to run inside a required branch-protection check reachable from
+merges or pushes to the default branch.
+
+For repos with large test suites where coverage instrumentation is too expensive to run on every PR
+or merge-queue entry, a repo may opt into scheduled enforcement on the default branch instead:
+
+```json
+"coverage": {
+  "floor": 78,
+  "floorCommit": "9f2c1ab",
+  "workflow": "coverage.yml",
+  "cadence": "scheduled"
+}
+```
+
+Putting both fields in `.claude/maintainerd.json` beside `coverage.floor` keeps switching to
+scheduled enforcement an explicit, reviewable diff to a tracked file (surfaced explicitly by
+`doctor` check 13b) rather than silent workflow drift — unlike `coverage.floor`, `cadence` is a
+declared posture rather than a one-way history ratchet. Under `"cadence": "scheduled"`, `doctor`
+still fails closed if the workflow lacks a `schedule:` (`cron:`) trigger, if the job or step is
+disabled, or if `continue-on-error: true` is set; it reads the `coverage` artifact from the latest
+default-branch run of `coverage.workflow` via the workflow-scoped Actions runs endpoint, warns if
+the latest scheduled run is older than twice the cron's longest inter-run gap (minimum 48 hours),
+and reports the scheduled posture explicitly rather than claiming per-merge gating.
 
 ### Adoption, and the direction of travel
 
