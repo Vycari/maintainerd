@@ -410,9 +410,11 @@ Pointers to the markdown rule files. See [Guidelines files](#guidelines-files).
 
 - `coverage.*` *(optional; absent = the ratchet has not been adopted here)* — `floor`, the whole
   percent of line coverage CI refuses to drop below, and `floorCommit`, the default-branch commit it
-  was measured on. Both are written by `bootstrap --adopt`; nothing else may write them, and the
-  floor may only ever **rise**. The mechanism is in [The coverage ratchet](#the-coverage-ratchet)
-  below.
+  was measured on (both written by `bootstrap --adopt`, and the floor may only ever **rise**), plus
+  optional human-edited `workflow` (filename under `.github/workflows/`, default `"ci.yml"`) and
+  `cadence` (`"required"` default, or `"scheduled"` for a cron workflow). `bootstrap --adopt`
+  preserves existing `workflow`/`cadence` keys when raising `floor`. The mechanism is in
+  [The coverage ratchet](#the-coverage-ratchet) below.
 - `labels.*` — GitHub label names the skills apply. They must already exist in the repo (bootstrap
   offers to create them).
 - `audits.enabled` *(optional; default `false`)* — the per-repo opt-in for **scheduled** audits,
@@ -1004,13 +1006,15 @@ or merge-queue entry, a repo may opt into scheduled enforcement on the default b
 }
 ```
 
-Putting both fields in `.claude/maintainerd.json` beside `coverage.floor` keeps the relaxation from
-per-merge gating to scheduled monitoring a reviewable diff to a tracked file rather than silent
-workflow drift. Under `"cadence": "scheduled"`, `doctor` still fails closed if the workflow lacks a
-`schedule:` (`cron:`) trigger, if the job or step is disabled, or if `continue-on-error: true` is
-set; it reads the `coverage` artifact from the latest default-branch run of `coverage.workflow`,
-warns if the latest scheduled run is older than 48 hours, and reports the scheduled posture
-explicitly rather than claiming per-merge gating.
+Putting both fields in `.claude/maintainerd.json` beside `coverage.floor` keeps switching to
+scheduled enforcement an explicit, reviewable diff to a tracked file (surfaced explicitly by
+`doctor` check 13b) rather than silent workflow drift — unlike `coverage.floor`, `cadence` is a
+declared posture rather than a one-way history ratchet. Under `"cadence": "scheduled"`, `doctor`
+still fails closed if the workflow lacks a `schedule:` (`cron:`) trigger, if the job or step is
+disabled, or if `continue-on-error: true` is set; it reads the `coverage` artifact from the latest
+default-branch run of `coverage.workflow` via the workflow-scoped Actions runs endpoint, warns if
+the latest scheduled run is older than twice the cron's longest inter-run gap (minimum 48 hours),
+and reports the scheduled posture explicitly rather than claiming per-merge gating.
 
 ### Adoption, and the direction of travel
 

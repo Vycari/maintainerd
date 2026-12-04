@@ -304,10 +304,13 @@ against it, so every build fails). `coverage.floorCommit` present and resolvable
 (`git cat-file -e <sha>^{commit}`) → else **WARN**: the number is still enforced, but nothing records
 what it was measured against, so nobody can reproduce it.
 
-If `coverage.workflow` is present, it must be a plain workflow filename under `.github/workflows/`
-ending in `.yml` or `.yaml` (no `/` or `..`), and that file must exist → else **FAIL**. Default
-when absent: `ci.yml`. If `coverage.cadence` is present, it must be `"required"` or `"scheduled"`
-→ else **FAIL**. Default when absent: `"required"`.
+If `coverage.workflow` is present, it must match `^[A-Za-z0-9._-]+\.(yml|yaml)$` (no slashes,
+`..`, quotes, or shell/jq metacharacters), and `.github/workflows/<workflow>` must exist → else
+**FAIL**. Default when absent: `ci.yml`. If `coverage.cadence` is present, it must be `"required"`
+or `"scheduled"` → else **FAIL**. Default when absent: `"required"`.
+
+On any **FAIL** in 13a (`floor`, `workflow`, or `cadence` invalid), **stop check 13 there** — do
+not run 13b or 13c against an invalid workflow filename or cadence.
 
 **b. CI enforces it.** The scaffolded gate is two things, and both must be present:
 
@@ -387,13 +390,15 @@ script is the same severity, since the step errors on every run. Fix for the mis
 
 **c. The default branch is above its own floor.** Read the `coverage` artifact from the **latest**
 run of the configured coverage workflow (`coverage.workflow`, default `ci.yml`) on the default
-branch:
+branch using the workflow-scoped runs endpoint (never an unscoped repo-wide listing, where
+high-frequency workflows on a busy repo push a low-frequency scheduled workflow past page 1):
 
 ```bash
-# Default (coverage.workflow absent): match .name == "ci" or (.path | endswith("/ci.yml")).
-# When coverage.workflow is set (e.g. "coverage.yml"): match (.path | endswith("/<workflow>")).
-gh api "repos/<config.repo>/actions/runs?branch=<config.defaultBranch>&per_page=100" \
-  --jq '[.workflow_runs[] | select(.name == "ci" or (.path | endswith("/ci.yml")))]
+# <workflow> is the validated filename from 13a (default: ci.yml).
+# If coverage.workflow is absent and ci.yml does not exist (404), fall back to resolving the
+# workflow id whose .name == "ci" via repos/<config.repo>/actions/workflows.
+gh api "repos/<config.repo>/actions/workflows/<workflow>/runs?branch=<config.defaultBranch>&per_page=10" \
+  --jq '[.workflow_runs[]]
         | sort_by([.run_number, .run_attempt]) | last
         | {id, run_number, run_attempt, status, conclusion, created_at, head_sha, html_url}'
 gh run download <id> --repo <config.repo> --name coverage --dir "$tmp"
@@ -409,9 +414,12 @@ falling back to one turns the check into a rubber stamp.
   `coverage.floor`, append the suggestion: "measured <n>%, floor <m>% — consider raising the floor to
   <n> in `.claude/maintainerd.json`". **Suggest it; never apply it.** doctor is report-only, and a
   ratchet that tightens itself turns the next unrelated red build into a mystery.
-  - When `coverage.cadence` is `"scheduled"` and the latest run's `created_at` is more than 48 hours
-    old → **WARN** naming the run's age and URL (scheduled workflows can stop firing or be
-    auto-disabled after repo inactivity, so a week-old green run is not current coverage).
+  - When `coverage.cadence` is `"scheduled"`, derive the staleness window from the workflow's
+    `schedule:` `cron:` expression as **2× the longest gap between consecutive scheduled runs**
+    (minimum 48 hours — e.g. 48h for daily, 144h for Mon–Fri where Fri→Mon is 72h, 14 days for
+    weekly). If the latest run's `created_at` exceeds that window → **WARN** naming the run's age
+    and URL (scheduled workflows can stop firing or be auto-disabled after inactivity). If the cron
+    period cannot be derived cleanly, note the run's age without warning.
 - `percent` < `floor` → **FAIL**: "the default branch is below its own floor" — naming both numbers
   and the run URL.
 - The latest run **failed or was cancelled** → **FAIL** in its own words: "the default branch's
