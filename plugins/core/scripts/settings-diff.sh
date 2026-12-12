@@ -479,7 +479,9 @@ findings="$(jq -n \
     | if $pat == "~ALL" then true
       elif $pat == "~DEFAULT_BRANCH" then $branch == (($repo | objects | .default_branch) // $e.defaultBranch // "main")
       else ($pat | glob_re) as $re
-           | $ref | test("^" + $re + "$")
+           # A bracket class fnmatch accepts but the regex engine refuses ([!], [z-a]) must not
+           # abort the whole audit: such a pattern is compared as literal text instead.
+           | $ref | (try test("^" + $re + "$") catch ($ref == $pat))
       end;
   def applies_to_branch:
     (.conditions.ref_name // null) as $c
@@ -493,7 +495,8 @@ findings="$(jq -n \
     elif $rules == null then
       [{ sev: "SKIP", section: "mergeQueue", msg: "rulesets not read — couldn'"'"'t verify the merge queue" }]
     else
-      ( [ $rules[] | select(.enforcement == "active") | select(applies_to_branch)
+      ( [ $rules[] | select(.enforcement == "active") | select((.target // "branch") == "branch")
+          | select(any(.rules[]?; .type == "merge_queue")) | select(applies_to_branch)
           | .rules[]? | select(.type == "merge_queue") ] ) as $mq
       | if ($mq | length) == 0 then
           [{ sev: "FAIL", section: "mergeQueue",

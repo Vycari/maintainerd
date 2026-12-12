@@ -687,6 +687,20 @@ run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/r
   --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-qmark.json" --labels "$d/labels-ok.json"
 expect_status "refs/heads/m?[a-z]n covers main" 0
 
+# A class fnmatch accepts but the regex engine refuses, on an unrelated ruleset, must not
+# abort the audit.
+jq '. + [{"name": "odd", "target": "branch", "enforcement": "active",
+          "conditions": {"ref_name": {"include": ["refs/heads/a[!]b", "refs/heads/[z-a]"], "exclude": []}},
+          "rules": [{"type": "deletion"}]}]' "$d/rules-mq-globstar.json" > "$d/rules-mq-badclass.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-badclass.json" --labels "$d/labels-ok.json"
+expect_status "a regex-invalid class on an unrelated ruleset does not abort the audit" 0
+jq '.[0].conditions.ref_name.include = ["refs/heads/[z-a]", "refs/heads/main"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-badclass-mq.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-badclass-mq.json" --labels "$d/labels-ok.json"
+expect_status "nor on the queue's own ruleset, whose other pattern still covers main" 0
+
 # GitHub resolves ~DEFAULT_BRANCH against the repo's live default_branch, not the profile's
 # defaultBranch: a repo whose default is master (profile says main) is read that way.
 jq '.default_branch = "master"' "$d/repo-ok.json" > "$d/repo-master.json"
