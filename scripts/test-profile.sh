@@ -582,6 +582,50 @@ fi
 expect_match "and the checks the profile adds without a pin are called out" \
   "with no pin — any app could satisfy those"
 
+# ── merge queue tuning: maxEntriesToBuild / checkTimeoutMinutes ──────────────────
+jq '.effective.mergeQueue.maxEntriesToBuild = 2 | .effective.mergeQueue.checkTimeoutMinutes = 360' "$d/eff-app.json" > "$d/eff-mq.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-none.json" --labels "$d/labels-ok.json"
+expect_match "a created queue ruleset takes max_entries_to_build from the profile" '"max_entries_to_build":2'
+expect_match "and check_response_timeout_minutes" '"check_response_timeout_minutes":360'
+run "$DIFF" --repo my-org/app --effective "$d/eff-app.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-none.json" --labels "$d/labels-ok.json"
+expect_match "keys the profile does not set keep the defaults (5)" '"max_entries_to_build":5'
+expect_match "and 60" '"check_response_timeout_minutes":60'
+
+cat > "$d/rules-mq-default.json" <<'JSON'
+[{"id": 1, "enforcement": "active",
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 5, "check_response_timeout_minutes": 60}}]}]
+JSON
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-default.json" --labels "$d/labels-ok.json"
+expect_status "an existing queue that differs from the profile's tuning is drift" 1
+expect_match  "max entries to build is named" "max entries to build is 5, profile wants 2"
+expect_match  "so is the check timeout" "check timeout (minutes) is 60, profile wants 360"
+cat > "$d/rules-mq-match.json" <<'JSON'
+[{"id": 1, "enforcement": "active",
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 2, "check_response_timeout_minutes": 360}}]}]
+JSON
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-match.json" --labels "$d/labels-ok.json"
+expect_status "an existing queue that matches is conformant" 0
+run "$DIFF" --repo my-org/app --effective "$d/eff-app.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-default.json" --labels "$d/labels-ok.json"
+expect_status "a profile that does not name the tuning has no opinion on it" 0
+
+jq '.defaults.mergeQueue.maxEntriesToBuild = 0' "$EXAMPLE" > "$d/mq-max0.json"
+run "$RESOLVE" --profile "$d/mq-max0.json" --repo my-org/app --language shell
+expect_status "maxEntriesToBuild out of range is rejected" 1
+expect_match  "naming it" 'defaults.mergeQueue.maxEntriesToBuild must be an integer from 1 to 100'
+jq '.defaults.mergeQueue.checkTimeoutMinutes = "60"' "$EXAMPLE" > "$d/mq-to-str.json"
+run "$RESOLVE" --profile "$d/mq-to-str.json" --repo my-org/app --language shell
+expect_status "a string checkTimeoutMinutes is rejected" 1
+expect_match  "naming it" 'defaults.mergeQueue.checkTimeoutMinutes must be an integer from 1 to 360'
+jq '.defaults.mergeQueue.maxEntriesToBuild = 2 | .defaults.mergeQueue.checkTimeoutMinutes = 360' "$EXAMPLE" > "$d/mq-ok.json"
+run "$RESOLVE" --profile "$d/mq-ok.json" --repo my-org/app --language shell
+expect_status "valid tuning resolves" 0
+expect_jq "and lands in the effective block" '.effective.mergeQueue.maxEntriesToBuild == 2 and .effective.mergeQueue.checkTimeoutMinutes == 360'
+
 # ── floors: stricter than the profile is conformant on a listed key ─────────────
 jq '.enforce_admins.enabled = true' "$d/prot-ok.json" > "$d/prot-strict.json"
 jq '.effective.protectionFloors = ["enforceAdmins"]' "$d/eff-app.json" > "$d/eff-floor.json"

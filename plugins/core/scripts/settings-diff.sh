@@ -461,19 +461,29 @@ findings="$(jq -n \
                        conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
                        rules: [ { type: "merge_queue",
                                   parameters: { merge_method: ($e.mergeQueue.mergeMethod // "squash" | ascii_upcase),
-                                                grouping_strategy: "ALLGREEN", max_entries_to_build: 5,
+                                                grouping_strategy: "ALLGREEN", max_entries_to_build: ($e.mergeQueue.maxEntriesToBuild // 5),
                                                 min_entries_to_merge: 1, max_entries_to_merge: 5,
                                                 min_entries_to_merge_wait_minutes: 5,
-                                                check_response_timeout_minutes: 60 } } ] } | tojson)
+                                                check_response_timeout_minutes: ($e.mergeQueue.checkTimeoutMinutes // 60) } } ] } | tojson)
                   + "\nJSON") }]
         else
           ( $mq[0].parameters.merge_method // "" | ascii_upcase ) as $have
           | ( $e.mergeQueue.mergeMethod // "squash" | ascii_upcase ) as $want
-          | if $have == $want then []
-            else [{ sev: "FAIL", section: "mergeQueue",
-                    msg: "the merge queue merges with \($have), profile wants \($want)",
-                    fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" }]
-            end
+          | ( [ if $have == $want then empty
+                else { sev: "FAIL", section: "mergeQueue",
+                       msg: "the merge queue merges with \($have), profile wants \($want)",
+                       fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" } end ]
+              # Only a value the profile names is held; an unset key is no opinion, so an
+              # the existing ruleset tuning is not reported as drift.
+              + [ ( [ { key: "maxEntriesToBuild", param: "max_entries_to_build", label: "max entries to build" },
+                    { key: "checkTimeoutMinutes", param: "check_response_timeout_minutes", label: "check timeout (minutes)" } ][]
+                  | . as $k
+                  | select(($e.mergeQueue | has($k.key)) and ($e.mergeQueue[$k.key] != null))
+                  | ( $mq[0].parameters[$k.param] ) as $got
+                  | select($got != $e.mergeQueue[$k.key])
+                  | { sev: "FAIL", section: "mergeQueue",
+                      msg: "the merge queue \($k.label) is \($got // "unset"), profile wants \($e.mergeQueue[$k.key])",
+                      fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" } ) ] )
         end
     end;
 

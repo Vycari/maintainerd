@@ -348,6 +348,8 @@ stops being followed (SC1091) under the profile's invocation.
 | `merge.deleteBranchOnMerge` | bool | `delete_branch_on_merge`. |
 | `mergeQueue.enabled` | bool | A **ruleset** rule, not a branch-protection key — see **Merge queue lives in a ruleset**. |
 | `mergeQueue.mergeMethod` | `SQUASH`\|`MERGE`\|`REBASE`, case-insensitive | The queue's merge method. |
+| `mergeQueue.maxEntriesToBuild` | int 1-100, optional | The ruleset's `max_entries_to_build` (build concurrency). Used when `settings-diff` prints the ruleset `POST`, default `5`; an existing ruleset that differs is a finding. Absent: no opinion, nothing is reported. |
+| `mergeQueue.checkTimeoutMinutes` | int 1-360, optional | The ruleset's `check_response_timeout_minutes`. Same handling as above, default `60` in the `POST`. |
 | `protection.requiredLinearHistory` | bool | `required_linear_history`. |
 | `protection.allowForcePushes` | bool | `allow_force_pushes`. |
 | `protection.allowDeletions` | bool | `allow_deletions`. |
