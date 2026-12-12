@@ -985,7 +985,10 @@ expect_match  "a public repo with required files gets the pointer" "NOTE  public
 expect_status "and it is not a difference" 0
 run "$DIFF" --repo my-org/app --effective "$d/eff-app2.json" --repo-settings "$d/r-priv-bad.json"
 expect_no_match "a private repo gets no files pointer" "checked by doctor"
+jq '.defaults.publicRepos = {"privateVulnerabilityReporting": true}' "$EXAMPLE" > "$d/pub-vuln-only.json"
+"$RESOLVE" --profile "$d/pub-vuln-only.json" --repo my-org/cli --language shell > "$d/eff-cli-vo.json"
 run "$DIFF" --repo my-org/cli --effective "$d/eff-cli-vo.json" --repo-settings "$d/r-pub-ok.json" --vuln-reporting "$d/vuln-on.json"
+expect_status "a block with no files requirement runs cleanly" 0
 expect_no_match "a block with no files requirement gets none" "checked by doctor"
 
 # Visibility unknown (repo settings not read) and the profile says private.
@@ -1001,8 +1004,6 @@ run "$DIFF" --repo my-org/app --effective "$d/eff-cli-nopub.json" --repo-setting
 expect_no_match "and no NOTE for a private repo" "not applicable"
 
 # Requirements the profile does not name are not checked.
-jq '.defaults.publicRepos = {"privateVulnerabilityReporting": true}' "$EXAMPLE" > "$d/pub-vuln-only.json"
-"$RESOLVE" --profile "$d/pub-vuln-only.json" --repo my-org/cli --language shell > "$d/eff-cli-vo.json"
 run "$DIFF" --repo my-org/cli --effective "$d/eff-cli-vo.json" --repo-settings "$d/r-pub-bad.json" --vuln-reporting "$d/vuln-on.json"
 expect_status "a block naming one requirement checks only that one" 0
 expect_no_match "scanning is not mentioned" "secret scanning"
