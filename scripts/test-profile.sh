@@ -649,6 +649,28 @@ run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/r
 expect_status "~ALL covers the default branch, so that queue is compared" 1
 expect_match  "and its tuning is drift" "max entries to build is 5, profile wants 2"
 
+# GitHub resolves ~DEFAULT_BRANCH against the repo's live default_branch, not the profile's
+# defaultBranch: a repo whose default is master (profile says main) is read that way.
+jq '.default_branch = "master"' "$d/repo-ok.json" > "$d/repo-master.json"
+jq '[.[1]]' "$d/rules-mq-release-first.json" > "$d/rules-mq-dflt-only.json"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "~DEFAULT_BRANCH covers the live default (master) even when the profile says main" 0
+expect_no_match "so no duplicate queue ruleset is proposed" "no active ruleset carries a merge_queue rule"
+jq '.[0].conditions.ref_name = {"include": ["~ALL"], "exclude": ["~DEFAULT_BRANCH"]}' \
+  "$d/rules-mq-dflt-only.json" > "$d/rules-mq-excl-dflt.json"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excl-dflt.json" --labels "$d/labels-ok.json"
+expect_status "an exclude of ~DEFAULT_BRANCH excludes the live default (master)" 1
+expect_match  "so master has no queue" "no active ruleset carries a merge_queue rule for master"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "a ~DEFAULT_BRANCH queue on a master-default repo does not cover main" 1
+expect_match  "so main is reported without one" "no active ruleset carries a merge_queue rule for main"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "without repo settings ~DEFAULT_BRANCH falls back to the profile's defaultBranch" 1
+
 jq '.defaults.mergeQueue.maxEntriesToBuild = 0' "$EXAMPLE" > "$d/mq-max0.json"
 run "$RESOLVE" --profile "$d/mq-max0.json" --repo my-org/app --language shell
 expect_status "maxEntriesToBuild out of range is rejected" 1

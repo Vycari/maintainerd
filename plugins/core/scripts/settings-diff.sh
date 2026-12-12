@@ -448,14 +448,16 @@ findings="$(jq -n \
 
   # ── merge queue: a ruleset rule, not a protection key ──────────────────────
   # Does a ruleset apply to $branch? Its ref_name condition decides: `~ALL`, `~DEFAULT_BRANCH`
-  # (the branch being checked when that is the profile'"'"'s defaultBranch), or a `refs/heads/`
+  # (the branch being checked when that is the repo'"'"'s live default_branch from --repo-settings,
+  # as GitHub resolves it; the profile'"'"'s defaultBranch only when repo settings were not read),
+  # or a `refs/heads/`
   # pattern where `*` stays inside one path segment and `**` crosses them; an exclude that
   # matches wins. A ruleset with no ref_name condition is taken to cover every branch. Without
   # this, a queue on a release branch could be the one compared with the profile.
   def ref_matches($pat):
     ("refs/heads/" + $branch) as $ref
     | if $pat == "~ALL" then true
-      elif $pat == "~DEFAULT_BRANCH" then $branch == ($e.defaultBranch // "main")
+      elif $pat == "~DEFAULT_BRANCH" then $branch == (($repo | objects | .default_branch) // $e.defaultBranch // "main")
       else ($pat | gsub("(?<c>[.+?^${}()|\\[\\]\\\\])"; "\\\(.c)")
                  | gsub("\\*\\*"; "\u0001") | gsub("\\*"; "[^/]*") | gsub("\u0001"; ".*")) as $re
            | $ref | test("^" + $re + "$")
