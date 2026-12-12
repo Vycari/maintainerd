@@ -65,6 +65,15 @@
 # the push) keeps the wait going. A second detail line (`verified:`) says
 # so. Any doubt waits as before.
 #
+# VR only (first-line mode, default stage; foreman's docs/design/vr-only-small-prs.md §3-§4): with
+# review.firstLine.vrOnlyMaxLines set, no score published at all and no open thread, `approved` also
+# comes from the first-line reviewer's check run on the head alone: from its App, concluded SUCCESS,
+# happy, naming the head, carrying "vr_only": {"lines": N, ...} with N below the limit, the PR's own
+# additions + deletions below it too, no check run of review.checkName from a review.bots App in any
+# state (a final review of the head is waited for), and no person's request for a final round since
+# the round began. A detail line (`vr-only:`) says so. The summary comment's `VR only:` text is never
+# read. Any doubt waits as before.
+#
 # Mechanical commits (review.mechanicalCommits, any mode; in first-line mode they waive only "the
 # score names the head", so an approval still needs a happy first-line round on the head, and open
 # threads are reported as findings): a score at or above the threshold on an
@@ -181,6 +190,10 @@ if [ "$(cfg '.review.mode' '')" = "first-line" ]; then
   # slug is a review.bots login, and the mention that asks it for a round.
   FL_GATE_CHECK="$(cfg '.review.checkName' 'Greptile Review')"
   FL_REREVIEW="$(cfg '.review.rereviewCommand' '@greptileai review')"
+  # The VR-only read (vr_only_by_first_line): off unless review.firstLine.vrOnlyMaxLines is a positive
+  # integer. An invalid value is off too: it can only make the tool wait for a final review.
+  FL_VRONLY_MAX="$(cfg '.review.firstLine.vrOnlyMaxLines' '0')"
+  { is_uint "$FL_VRONLY_MAX" && [ "$FL_VRONLY_MAX" -gt 0 ]; } 2>/dev/null || FL_VRONLY_MAX=0
 fi
 [ "$STAGE" != "vr" ] || [ "$FIRST_LINE" = "1" ] ||
   die 3 "--stage vr needs review.mode \"first-line\" in the repository's config"
@@ -998,6 +1011,75 @@ verified_by_first_line() {
   return 0
 }
 
+# vr_only_by_first_line <head> — a VR-only hand-off (first-line mode only; foreman's
+# docs/design/vr-only-small-prs.md §3-§4). The first-line reviewer was the only reviewer: the PR is
+# small, so it never asked the final reviewer for a round, and no score will ever be published.
+# True only when all of these hold, on reads taken in this order, the last one last:
+#   - review.firstLine.vrOnlyMaxLines is a positive integer, and the poll found no score at all;
+#   - fl_read: the first-line reviewer is happy on the head, with the same open threads, review
+#     decision, head and (empty) scores the poll judged on;
+#   - that run concluded SUCCESS, its JSON names the head itself (an "unchanged since" re-post is not
+#     enough here), and carries "vr_only": {"lines": N, ...} with N below the configured limit (and
+#     below the run's own max_lines when it states one);
+#   - the PR's own additions + deletions, read again, are below the limit too, on the same head;
+#   - a read of the head commit's check runs named review.checkName shows the head unmoved, the same
+#     threads and decision, nothing truncated, and no run by a review.bots App: a final review of the
+#     head, queued, running or done, means the final reviewer owns the head, and it is waited for;
+#   - last, no_rereview_request: nobody but the reviewers has asked for a final round since the
+#     cutoff (the earlier of the round's start and the head commit's committer date).
+# The summary comment's "VR only:" text is never read: anyone can write a comment, only the App
+# writes its check run. Anything unreadable or doubtful is "not VR-only", and the poll waits as before.
+vr_only_by_first_line() {
+  local head="$1" lines maxl size now_pr mention gql cut started
+  COVERED_NOTE=""
+  { [ "$FIRST_LINE" = "1" ] && [ "$FL_VRONLY_MAX" -gt 0 ]; } || return 1
+  fl_read "$head" || return 1
+  [ "$VR_KIND" = "happy" ] || return 1
+  [ "$(printf '%s' "$VR_RUN" | jq -r '.conclusion // ""')" = "SUCCESS" ] || return 1
+  is_head_sha "$(printf '%s' "$VR_JSON" | jq -r '.reviewed_sha // ""')" "$head" || return 1
+  lines="$(printf '%s' "$VR_JSON" | jq -r '.vr_only | select(type == "object") | .lines
+    | select(type == "number" and . >= 0 and . == floor) | floor' 2>/dev/null)" || return 1
+  is_uint "$lines" || return 1
+  [ "$lines" -lt "$FL_VRONLY_MAX" ] || return 1
+  maxl="$(printf '%s' "$VR_JSON" | jq -r '.vr_only.max_lines // empty' 2>/dev/null)" || return 1
+  [ -z "$maxl" ] || { is_uint "$maxl" && [ "$lines" -lt "$maxl" ]; } || return 1
+  now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews,additions,deletions 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$now_pr" | jq -r '.headRefOid // ""')" = "$head" ] || return 1
+  size="$(printf '%s' "$now_pr" | jq -r '(.additions // empty) as $a | (.deletions // empty) as $d
+    | select(($a | type) == "number" and ($d | type) == "number") | $a + $d' 2>/dev/null)" || return 1
+  is_uint "$size" || return 1
+  [ "$size" -lt "$FL_VRONLY_MAX" ] || return 1
+  started="$(printf '%s' "$VR_RUN" | jq -r '.startedAt // ""')"
+  [ -n "$started" ] || return 1
+  mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z' | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^@/) { print $i; exit } }')"
+  [ -n "$mention" ] || mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z')"
+  [ -n "$mention" ] || return 1
+  gql="$(fetch_gql "$FL_GATE_CHECK")" || return 1
+  [ "$(unresolved_threads "$gql")" = "$MECH_THREADS" ] || return 1
+  printf '%s' "$gql" | jq -s -e --arg d "$MECH_DECISION" --arg head "$head" --arg name "$FL_GATE_CHECK" \
+    --argjson bots "$BOTS_JSON" '
+    [.[].data.repository.pullRequest] as $p
+    | ($p | all((.reviewDecision // "") == $d))
+      and ($p[0].commits.nodes | length == 1 and .[0].commit.oid == $head)
+      and ([$p[].commits.nodes[]?.commit.checkSuites]
+           | all(.pageInfo.hasNextPage != true and all(.nodes[]?; .checkRuns.pageInfo.hasNextPage != true))
+           and ([.[].nodes[]? | select((.app.slug // "") as $s | any($bots[]; . == $s))
+                 | .checkRuns.nodes[]? | select(.name == $name)] | length == 0))' >/dev/null 2>&1 || return 1
+  # The cutoff for a person's request: the earlier of the round's start and the head commit's
+  # committer date (the pusher can set only the latter). Anything unreadable is "not VR-only".
+  cut="$(printf '%s' "$gql" | jq -s -r --arg s "$started" "$JQ_TS"'
+    [.[].data.repository.pullRequest.commits.nodes[]?.commit] as $c
+    | [$c[].committedDate | ts] as $cd
+    | ($s | ts) as $st
+    | if $st == null or ($cd | length) == 0 or any($cd[]; . == null)
+      then empty else [$st] + $cd | min | floor end' 2>/dev/null)" || return 1
+  is_uint "$cut" || return 1
+  # Read last, right before approving: a request posted while the reads above ran is still seen.
+  no_rereview_request "$cut" "$mention" || return 1
+  COVERED_NOTE="  vr-only: no final review (${size} changed lines, under review.firstLine.vrOnlyMaxLines $FL_VRONLY_MAX); the first-line reviewer was the only reviewer on ${head:0:7}"
+  return 0
+}
+
 # score_from_text <text> — prints "<n>/<m> <sha>" (sha may be empty) when the text carries a
 # `Confidence Score: n/m` token, nothing otherwise. Tolerates markdown around the token.
 score_from_text() {
@@ -1231,7 +1313,16 @@ poll_once() {
     [ "$stale" = "0" ] || return 0
     [ "$decision" = "APPROVED" ] || [ -n "$scores" ] || return 0
   else
-    [ -n "$scores" ] || return 0 # no bot has published a score at all yet
+    if [ -z "$scores" ]; then
+      # No bot has published a score. A VR-only hand-off (first-line mode, an opted-in repo) is a
+      # review that is done: the first-line reviewer was the only one. Otherwise nothing yet.
+      if [ "$FIRST_LINE" = "1" ] && [ "$FL_VRONLY_MAX" -gt 0 ] && [ "$n" -eq 0 ] &&
+        [ "$decision" != "CHANGES_REQUESTED" ] && vr_only_by_first_line "$head"; then
+        VERDICT="approved"
+        DETAIL="$COVERED_NOTE"
+      fi
+      return 0
+    fi
     while IFS= read -r line; do
       [ -n "$line" ] || continue
       bot="${line%% *}"

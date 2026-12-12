@@ -1655,6 +1655,114 @@ write_config '{"review":{"approvalThreshold":"5/5","bots":["greptile-apps[bot]"]
 run_tool "$WFR" 7 "${FAST[@]}"
 expect "verified, inert: without review.mode first-line the same data keeps waiting" timeout 2
 
+# VR only (foreman docs/design/vr-only-small-prs.md §3-§4): a small PR whose only reviewer is VR. No
+# Greptile score exists or ever will; VR's check run on the head carries "vr_only", and the script
+# stops waiting for a final round.
+CFG_VRO='{"review":{"mode":"first-line","approvalThreshold":"5/5","bots":["greptile-apps[bot]"],"firstLine":{"vrOnlyMaxLines":100}}}'
+# vro_json <reviewed_sha> <vr_only-json> — VR's verdict with the vr_only block (null leaves it out).
+vro_json() {
+  jq -n -c --arg sha "$1" --argjson vo "$2" '{score: 5, max: 5, reviewed_sha: $sha, round: 1,
+    mode: "first-line", open: {p0: 0, p1: 0, p2: 0}, findings: [], disputed: [], escalated: [],
+    happy: true, greptile_requested: null}
+    + (if $vo == null then {} else {vr_only: $vo} end)'
+}
+VRO_BLOCK='{"lines": 40, "max_lines": 100, "stage_set": "neon", "round": 1}'
+# vro_case <case> <config> <suites-json> [extra prview jq] — no score anywhere, a 40-line PR.
+vro_case() {
+  new_case "$1"
+  write_config "$2"
+  write_prview "" ".additions = 30 | .deletions = 10${4:+ | $4}"
+  write_threads "" '[]'
+  write_suites "$3"
+}
+VRO_SUITES="[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+
+vro_case vro-ok "$CFG_VRO" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a happy successful VR run with vr_only on a small PR, no score -> approved" approved 0
+expect_contains "vr-only: the output names vr-only" "vr-only: no final review (40 changed lines"
+
+vro_case vro-off "$(printf '%s' "$CFG_VRO" | jq -c 'del(.review.firstLine)')" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: vrOnlyMaxLines unset -> keeps waiting" timeout 2
+for bad in 0 -5 '"x"' 1.5; do
+  vro_case "vro-badmax" "$(printf '%s' "$CFG_VRO" | jq -c --argjson m "$bad" '.review.firstLine.vrOnlyMaxLines = $m')" "$VRO_SUITES"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: vrOnlyMaxLines $bad is off -> keeps waiting" timeout 2
+done
+vro_case vro-not-first-line "$(printf '%s' "$CFG_VRO" | jq -c 'del(.review.mode)')" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only, inert: without review.mode first-line -> keeps waiting" timeout 2
+
+# The run is VR's word; a comment is not.
+vro_case vro-comment-only "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" null)")]")]" \
+  ".comments += [{author: {login: \"vycari-review\"}, body: \"VR only: no Greptile round needed.\", createdAt: \"2026-10-16T00:02:00Z\"}]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a VR only: comment without vr_only in the run -> keeps waiting" timeout 2
+vro_case vro-nonsuccess "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run NEUTRAL "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: the run did not conclude success -> keeps waiting" timeout 2
+vro_case vro-other-app "$CFG_VRO" "[$(cr_suite someone-else "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a same-named run from another App is not VR's -> keeps waiting" timeout 2
+vro_case vro-other-head "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$OLD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a run that names another commit -> keeps waiting" timeout 2
+vro_case vro-unchanged "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$OLD_SHA" "$VRO_BLOCK")" "unchanged since ${OLD_SHA:0:7}")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: an 'unchanged since' re-post is not enough -> keeps waiting" timeout 2
+
+# Size: the run's lines, the PR's own size, and the run's own max_lines each hold it back.
+for lines in 100 250; do
+  vro_case "vro-run-lines-$lines" "$CFG_VRO" \
+    "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "{\"lines\": $lines, \"max_lines\": 300, \"stage_set\": \"neon\", \"round\": 1}")")]")]"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: the run's lines $lines are not under the limit 100 -> keeps waiting" timeout 2
+done
+vro_case vro-pr-grew "$CFG_VRO" "$VRO_SUITES" '.additions = 90 | .deletions = 10'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: the PR itself is 100 lines now (strictly under) -> keeps waiting" timeout 2
+vro_case vro-pr-size-unreadable "$CFG_VRO" "$VRO_SUITES" 'del(.additions)'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: an unreadable PR size -> keeps waiting" timeout 2
+vro_case vro-run-max-lower "$CFG_VRO" \
+  "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" '{"lines": 40, "max_lines": 40, "stage_set": "neon", "round": 1}')")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: lines not under the run's own max_lines -> keeps waiting" timeout 2
+
+# Greptile reviewed (or was asked): the final reviewer owns the head.
+for st in QUEUED IN_PROGRESS COMPLETED; do
+  vro_case "vro-greptile-$st" "$CFG_VRO" \
+    "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]"), $(cr_suite greptile-apps "[$(gr_run "$st")]")]"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: a $st Greptile Review run on the head -> keeps waiting" timeout 2
+done
+vro_case vro-greptile-score "$CFG_VRO" "$VRO_SUITES" ".comments = [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a Greptile score exists -> the normal flow, never vr-only"
+vro_case vro-human-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:05:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a person's @greptileai since VR's round started -> keeps waiting" timeout 2
+
+# Anything open or changing holds it.
+vro_case vro-open-thread "$CFG_VRO" "$VRO_SUITES"
+write_threads "" "$THREAD_OPEN"
+write_suites "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: an open thread is never approved over"
+vro_case vro-changes-requested "$CFG_VRO" "$VRO_SUITES" '.reviewDecision = "CHANGES_REQUESTED"'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a human's changes-requested still blocks"
+vro_case vro-late-head "$CFG_VRO" "$VRO_SUITES"
+printf 'cccccccc33333333333333333333333333333333' >"$STUB_DIR/prhead"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a head that moved by the re-read -> keeps waiting" timeout 2
+vro_case vro-not-happy "$CFG_VRO" \
+  "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK" | jq -c '.happy = false')")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: VR not happy -> keeps waiting" timeout 2
+
 new_case fl-final-on-head
 write_config "$CFG_FL"
 write_prview "" ".comments = [$(bot_comment "$(greptile_text 5/5 aaaaaaa)")]"

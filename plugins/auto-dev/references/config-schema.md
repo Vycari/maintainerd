@@ -789,7 +789,17 @@ Pointers to the markdown rule files. See [Guidelines files](#guidelines-files).
   review-memory risky path and leaves no finding disputed, the reviewer publishes `gate_fix_verified`
   and posts no `review.rereviewCommand`. Foreman's publisher and merge gate and `ws prs` read these
   two keys; nothing in this repository does. Set `verifyGateFixes` to `false`, or remove it, to roll
-  back. Around every push, `address-review` also answers every unresolved inline thread by a
+  back. `vrOnlyMaxLines` *(positive integer; absent, `0` or invalid = off)* turns on the VR-only
+  hand-off (foreman's `docs/design/vr-only-small-prs.md`): a PR whose additions + deletions (GitHub's
+  pulls API, at the reviewed head) are strictly under it, that touches no review-memory risky path
+  and whose round ran on the first-line reviewer's primary engine, is reviewed by the first-line
+  reviewer alone: it posts no `review.rereviewCommand`, its summary's hand-off line starts
+  `VR only:`, and its check run carries `vr_only: {lines, max_lines, stage_set, round}`.
+  `vrOnlyAuditEvery` *(positive integer, default `4`)* sends every PR whose number is a multiple of it
+  to the final reviewer anyway, to keep the rate measured (`1` audits every PR); an audited PR gets
+  the ordinary hand-off. As with `verifyGateFixes`, the publisher, the merge gate and `ws prs` read
+  these keys; this repository's only reader is `wait-for-review.sh`, which reads `vrOnlyMaxLines`.
+  Around every push, `address-review` also answers every unresolved inline thread by a
   `review.bots` login: `Fixed in <sha>`, or a reply starting `disputePrefix`, `Declined:` or `Deferred:`
   (the last with an issue reference); the first-line reviewer holds its hand-off until they are
   answered. The verdict JSON in the check run's `output.text` is
@@ -825,6 +835,19 @@ Pointers to the markdown rule files. See [Guidelines files](#guidelines-files).
   and scores again before approving, as for mechanical commits, and neither is reported past the
   deadline. Any doubt keeps the wait going, as without them. `address-review`
   treats both alike: no re-review request, no waiting.
+
+  **VR only** (same stage and mode; inert unless `vrOnlyMaxLines` is set): with no score published
+  at all, no open review thread and no "changes requested", the first-line reviewer's check run alone
+  yields `approved` (with a `vr-only:` line) when it concluded `success`, is happy, names the head
+  itself and carries `"vr_only": {"lines": N, ...}` with N under `vrOnlyMaxLines` (and under its own
+  `max_lines`), and the PR's own additions + deletions, read again, are under it too. As for
+  *verified*, no check run named `review.checkName` from a `review.bots` App may exist on the head in
+  any state (a final review of the head is waited for and scored as usual), the head, decision and
+  threads are read again before approving, and last, no one but the reviewers may have carried the
+  `review.rereviewCommand` mention since the earlier of that round's start and the head commit's
+  committer date. The summary comment's `VR only:` line is never read, since anyone can write a
+  comment. Any doubt, a Greptile score on the PR included, keeps the wait going or leaves the PR to
+  the ordinary flow.
 - `release.*` *(optional; `null`/omitted = no versioned releases — the repo ships continuously)* —
   the version-bump mechanism (`versionCommand` with `{level}`, `versionPushesTag`), the notes file
   to update (`notesFile`), an optional README section to sync (`readmeSection`), and whether to
