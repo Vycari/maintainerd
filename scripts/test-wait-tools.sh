@@ -1744,6 +1744,31 @@ vro_case vro-human-request "$CFG_VRO" "$VRO_SUITES" \
   '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:05:00Z"}]'
 run_tool "$WFR" 7 "${FAST[@]}"
 expect "vr-only: a person's @greptileai since VR's round started -> keeps waiting" timeout 2
+# No score exists, so no request has been answered: one from before the round, before the head
+# commit, or before a follow-up push is still waited for (VR-86aefaee).
+vro_case vro-old-human-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-01-01T00:00:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a person's @greptileai from long before the head commit -> keeps waiting" timeout 2
+COMMIT_DATE=2030-01-01T00:00:00Z vro_case vro-future-commit-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:05:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a future committer date does not hide a person's request -> keeps waiting" timeout 2
+
+# late_score_on_read <n> — the n-th PR re-read finds a bot's below-bar score that landed after the
+# poll's read (on an older commit, so no check run on the head shows it) (VR-ffec2b76).
+late_score_on_read() {
+  printf '#!/usr/bin/env bash\nc="$(cat "%s/.hookcount" 2>/dev/null || echo 0)"; c=$((c + 1)); echo "$c" >"%s/.hookcount"\n[ "$c" -ne %s ] || { jq -c %q "%s/prview" >"%s/prview.new" && mv "%s/prview.new" "%s/prview"; }\n' \
+    "$STUB_DIR" "$STUB_DIR" "$1" ".comments += [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]" \
+    "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" >"$STUB_DIR/prviewhook"
+  chmod +x "$STUB_DIR/prviewhook"
+}
+for n in 2 3; do
+  vro_case "vro-late-score-$n" "$CFG_VRO" "$VRO_SUITES"
+  late_score_on_read "$n"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect_not_approved "vr-only: a score that lands by PR re-read $n is never approved over"
+done
 
 # Anything open or changing holds it.
 vro_case vro-open-thread "$CFG_VRO" "$VRO_SUITES"

@@ -143,7 +143,8 @@ empty, still walk the other two, and say in the round report that the hint didn'
 that has gone stale should be visible, not quietly authoritative.
 
 **No score anywhere, with a threshold configured → stop** (unless the PR takes the skip-label
-exception below). Don't push another round, don't report approved, don't report the threshold as
+exception below, or, in first-line mode, `wait-for-review.sh` reported `approved` with a `vr-only:`
+line: VR was the only reviewer and no score will ever exist; see [Stage 2](#stage-2-the-final-reviewer)). Don't push another round, don't report approved, don't report the threshold as
 met-by-default:
 
 ```text
@@ -1036,8 +1037,10 @@ and running the wrong one is the bug this section exists to prevent.
   since it is covered by `review.mechanicalCommits` (say so in the summary). Otherwise a stale score
   is not a met one.
 - The score **meets the threshold** — denominators match, numerator `>= n`.
-- (First-line mode: `wait-for-review.sh` reporting `approved` with a `covered:`, `verified:` or
-  `vr-only:` line stands in for the two conditions above; see [Stage 2](#stage-2-the-final-reviewer).)
+- (First-line mode: `wait-for-review.sh` reporting `approved` with a `covered:` or `verified:` line
+  stands in for the two conditions above, and one with a `vr-only:` line stands in for all three:
+  no score exists on a VR-only PR, so "no score found" is not a halt there; see
+  [Stage 2](#stage-2-the-final-reviewer).)
 - No unresolved review threads, no new comments since the last push, checks green — as above.
 - No human has `CHANGES_REQUESTED` outstanding. A human block outranks any score.
 
@@ -1114,7 +1117,9 @@ maintainer's.
   that didn't run, an integration that lost the repo, and a PR that genuinely passed all look
   identical from inside this loop, and only one of them is safe to assume. The exception is a
   non-draft PR carrying `config.review.skipLabel`: the repo said no bot runs there, so it takes the
-  skip-labelled exit (check runs and commit statuses green) instead.
+  skip-labelled exit (check runs and commit statuses green) instead. In first-line mode, so does a PR
+  that `wait-for-review.sh` reported `approved` with a `vr-only:` line: that is the script's verdict,
+  never your own reading of a missing score.
 - **A reviewer requests scope creep**: reply acknowledging, file a follow-up issue, link it from the
   reply. Don't expand the PR. (If `create-issue` is installed, use it to file the follow-up.) Under
   `createPr.requireIssueForDeferredWork` this stops being a convention and becomes a gate on the
