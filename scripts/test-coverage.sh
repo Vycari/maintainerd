@@ -248,6 +248,17 @@ expect_status "jacoco: a truncated closing tag: fails" 1 "$status" "$output"
 echo '<report name="e"><counter type="LINE" missed="10" covered="90"/><!-- unterminated </report>' > "$d/jacoco.xml"
 run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
 expect_status "jacoco: an unterminated comment: fails" 1 "$status" "$output"
+# A repeated attribute is not well-formed: keeping the last (or first) value would be a guess.
+for dup in 'missed="90" covered="10" missed="0"' 'missed="0" covered="10" covered="90"' \
+           'type="BRANCH" missed="0" covered="10" type="LINE"'; do
+  echo "<report name=\"e\"><counter type=\"LINE\" $dup/></report>" > "$d/jacoco.xml"
+  [ "${dup#type}" = "$dup" ] || echo "<report name=\"e\"><counter $dup/></report>" > "$d/jacoco.xml"
+  run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+  expect_status "jacoco: a repeated attribute fails closed ($dup)" 1 "$status" "$output"
+done
+echo '<report name="e" name="f"><counter type="LINE" missed="10" covered="90"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a repeated attribute on any element fails closed" 1 "$status" "$output"
 rm -rf "$d"
 
 # The file name goes to awk on stdin: an operand like report=1.xml is an awk assignment.

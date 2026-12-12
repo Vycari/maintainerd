@@ -160,8 +160,9 @@ try_shape() {
 # than split on "<", so no XML tool is needed and the parse is still a real one: comments,
 # CDATA, processing instructions and the DOCTYPE are skipped whole (a counter inside a
 # comment is not a counter), a tag ends at the first ">" outside quotes, every attribute
-# must parse, closing tags must match their opening tags, and there is exactly one root
-# element with nothing but whitespace, comments and PIs after it. Anything else is
+# must parse and appear at most once in its tag, closing tags must match their opening
+# tags, and there is exactly one root element with nothing but whitespace, comments and
+# PIs after it. Anything else is
 # malformed and prints nothing. Prints "<missed> <covered>" for exactly one top-level LINE
 # counter in a <report> root, and nothing otherwise, so a malformed, empty or ambiguous
 # report fails closed. A total of 0 lines is "nothing measured", not "0%".
@@ -210,11 +211,14 @@ jacoco_percent() {
       if (name !~ /^[A-Za-z_:][-A-Za-z0-9_:.]*$/) fail()
       if (depth == 0) { if (rootdone) fail(); root = name }
       rest = substr(tag, length(name) + 1)
-      typ = ""; mi = ""; cv = ""
+      typ = ""; mi = ""; cv = ""; split("", seen)
       while (match(rest, attr_re)) {
         a = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
         sub("^" ws "+", "", a)
         key = a; sub(ws "*=.*", "", key)
+        # A repeated attribute is not well-formed XML; keeping either value would be a guess.
+        if (key in seen) fail()
+        seen[key] = 1
         val = a; sub("^[^=]*=" ws "*", "", val); val = substr(val, 2, length(val) - 2)
         if (key == "type") typ = val
         else if (key == "missed") mi = val
