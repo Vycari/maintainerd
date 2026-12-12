@@ -686,6 +686,20 @@ jq '.[0].conditions.ref_name.include = ["refs/heads/m?[a-z]n"]' \
 run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
   --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-qmark.json" --labels "$d/labels-ok.json"
 expect_status "refs/heads/m?[a-z]n covers main" 0
+# A class never matches a slash, negated or ranged, as in File.fnmatch with FNM_PATHNAME.
+for cls in '[!a]' '[^a]' '[.-0]'; do
+  jq --arg p "refs/heads/release${cls}main" '.[0].conditions.ref_name.include = [$p]' \
+    "$d/rules-mq-globstar.json" > "$d/rules-mq-classslash.json"
+  run "$DIFF" --repo my-org/app --branch release/main --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+    --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-classslash.json" --labels "$d/labels-ok.json"
+  expect_status "refs/heads/release${cls}main does not cover release/main" 1
+  expect_match  "so release/main has no queue (${cls})" "no active ruleset carries a merge_queue rule for release/main"
+done
+jq '.[0].conditions.ref_name.include = ["refs/heads/release[!a]main"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-classok.json"
+run "$DIFF" --repo my-org/app --branch release-main --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-classok.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/release[!a]main still covers release-main" 0
 
 # A class fnmatch accepts but the regex engine refuses, on an unrelated ruleset, must not
 # abort the audit.

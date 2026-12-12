@@ -459,7 +459,7 @@ findings="$(jq -n \
   def seg_re:
     [ scan("\\[[^\\]/]+\\]|\\*+|.") ]
     | map(if startswith("[") and length > 2 then
-            "[" + (.[1:-1] | if startswith("!") then "^" + .[1:] else . end
+            "(?!/)[" + (.[1:-1] | if startswith("!") then "^" + .[1:] else . end
                            | gsub("(?<c>[\\\\\\[])"; "\\\(.c)")) + "]"
           elif startswith("*") then "[^/]*"
           elif . == "?" then "[^/]"
