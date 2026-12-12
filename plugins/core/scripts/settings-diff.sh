@@ -447,12 +447,33 @@ findings="$(jq -n \
     end;
 
   # ── merge queue: a ruleset rule, not a protection key ──────────────────────
+  # Does a ruleset apply to $branch? Its ref_name condition decides: `~ALL`, `~DEFAULT_BRANCH`
+  # (the branch being checked when that is the profile'"'"'s defaultBranch), or a `refs/heads/`
+  # pattern where `*` stays inside one path segment and `**` crosses them; an exclude that
+  # matches wins. A ruleset with no ref_name condition is taken to cover every branch. Without
+  # this, a queue on a release branch could be the one compared with the profile.
+  def ref_matches($pat):
+    ("refs/heads/" + $branch) as $ref
+    | if $pat == "~ALL" then true
+      elif $pat == "~DEFAULT_BRANCH" then $branch == ($e.defaultBranch // "main")
+      else ($pat | gsub("(?<c>[.+?^${}()|\\[\\]\\\\])"; "\\\(.c)")
+                 | gsub("\\*\\*"; "\u0001") | gsub("\\*"; "[^/]*") | gsub("\u0001"; ".*")) as $re
+           | $ref | test("^" + $re + "$")
+      end;
+  def applies_to_branch:
+    (.conditions.ref_name // null) as $c
+    | if $c == null then true
+      else ([ ($c.include // [])[] | select(ref_matches(.)) ] | length > 0)
+           and ([ ($c.exclude // [])[] | select(ref_matches(.)) ] | length == 0)
+      end;
+
   def merge_queue_findings:
     if ($e.mergeQueue | not) or ($e.mergeQueue.enabled | not) then []
     elif $rules == null then
       [{ sev: "SKIP", section: "mergeQueue", msg: "rulesets not read — couldn'"'"'t verify the merge queue" }]
     else
-      ( [ $rules[] | select(.enforcement == "active") | .rules[]? | select(.type == "merge_queue") ] ) as $mq
+      ( [ $rules[] | select(.enforcement == "active") | select(applies_to_branch)
+          | .rules[]? | select(.type == "merge_queue") ] ) as $mq
       | if ($mq | length) == 0 then
           [{ sev: "FAIL", section: "mergeQueue",
              msg: "no active ruleset carries a merge_queue rule for \($branch)",
