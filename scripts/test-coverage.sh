@@ -129,6 +129,163 @@ run "$d" "$ADAPT" --tool llvm-cov --input coverage.json
 expect_status "llvm-cov percentage above 100: fails" 1 "$status" "$output"
 rm -rf "$d"
 
+# ── JaCoCo XML (Kotlin/Gradle: the jacoco plugin, or Kover's koverXmlReport) ───────
+# Nested counters (method, class, package) come first and must not be read: the number is
+# the one that is a direct child of <report>.
+d="$(scratch)"
+cat > "$d/jacoco.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">
+<report name="app">
+  <sessioninfo id="host-1" start="1" dump="2"/>
+  <package name="ai/vycari/app">
+    <class name="ai/vycari/app/A" sourcefilename="A.kt">
+      <method name="&lt;init&gt;" desc="()V" line="3">
+        <counter type="INSTRUCTION" missed="0" covered="5"/>
+        <counter type="LINE" missed="0" covered="1"/>
+      </method>
+      <counter type="LINE" missed="9" covered="1"/>
+    </class>
+    <sourcefile name="A.kt">
+      <line nr="3" mi="0" ci="5" mb="0" cb="0"/>
+      <counter type="LINE" missed="9" covered="1"/>
+    </sourcefile>
+    <counter type="LINE" missed="9" covered="1"/>
+  </package>
+  <counter type="INSTRUCTION" missed="40" covered="160"/>
+  <counter type="BRANCH" missed="10" covered="10"/>
+  <counter type="LINE" missed="43" covered="157"/>
+  <counter type="METHOD" missed="5" covered="35"/>
+</report>
+XML
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: exits 0" 0 "$status" "$output"
+expect_match "jacoco: takes the report's own LINE counter, not a nested one or another type" \
+  '{"metric":"lines","percent":78.5}' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+run "$d" "$ADAPT"
+expect_status "jacoco: discovers jacoco.xml and auto-detects it" 0 "$status" "$output"
+expect_match "jacoco: auto names the shape" "(jacoco)" "$output"
+run "$d" "$ADAPT"
+expect_status "jacoco beside its output: the retry succeeds too" 0 "$status" "$output"
+rm -rf "$d"
+
+# Kover's merged report and a one-line file with a fractional result.
+d="$(scratch)"; mkdir -p "$d/build/reports/kover"
+echo '<report name="k"><counter type="LINE" missed="5" covered="3"/></report>' > "$d/build/reports/kover/report.xml"
+run "$d" "$ADAPT"
+expect_status "jacoco: finds Kover's default report path" 0 "$status" "$output"
+expect_match "jacoco: keeps the fractional percentage" '{"metric":"lines","percent":37.5}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+# Fail closed.
+d="$(scratch)"
+echo '<report name="e"><counter type="LINE" missed="0" covered="0"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with no measured lines: fails rather than reporting 0" 1 "$status" "$output"
+expect_match "jacoco no lines: names the expected counter" 'type="LINE"' "$output"
+echo '<report name="e"><package name="p"><counter type="LINE" missed="1" covered="1"/></package></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with only nested counters: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="1" covered="1"/><counter type="LINE" missed="2" covered="2"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with two top-level LINE counters: fails rather than picking one" 1 "$status" "$output"
+echo '<coverage line-rate="0.9"><counter type="LINE" missed="1" covered="1"/></coverage>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco on another XML root (Cobertura): fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="1" covered="1"/>' > "$d/jacoco.xml"
+echo '{"totals": {"percent_covered": 50}}' > "$d/coverage.json"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco on a truncated report (never closed): fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool jacoco --input coverage.json
+expect_status "jacoco forced on a JSON file: fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool istanbul --input jacoco.xml
+expect_status "a JSON shape forced on an XML file: fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool jacoco --input missing.xml
+expect_status "jacoco with no such file: fails" 1 "$status" "$output"
+rm -rf "$d"
+
+# The parse is a real one, not a split on "<": comments, quoted ">" and a second root.
+d="$(scratch)"
+echo '<report name="e"><!-- <counter type="LINE" missed="0" covered="100"/> --></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a LINE counter inside a comment is not a counter" 1 "$status" "$output"
+echo '<report name="e"><!-- see <docs> --><counter type="LINE" missed="10" covered="90"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a comment holding markup does not break the parse" 0 "$status" "$output"
+expect_match "jacoco: comment with markup still reads the counter" '{"metric":"lines","percent":90}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+printf '%s\n' '<report name="e">' '<!--' '  <counter type="LINE" missed="0" covered="100"/>' '-->' \
+  '<sessioninfo id="a>b" start="1" dump="2"/>' "<counter type='LINE' missed='10' covered='30'/>" '</report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a multi-line comment and a quoted '>' in an attribute" 0 "$status" "$output"
+expect_match "jacoco: quoted '>' and single-quoted attributes read right" '{"metric":"lines","percent":75}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+echo '<report name="e"><counter note="type=&quot;LINE&quot;" type="BRANCH" missed="1" covered="1"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: type=\"LINE\" inside another attribute's value is not the type" 1 "$status" "$output"
+echo '<report name="m1"></report><report name="m2"><counter type="LINE" missed="10" covered="90"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: two concatenated reports (a second root): fails" 1 "$status" "$output"
+echo '<report name="m1"/><coverage><counter type="LINE" missed="10" covered="90"/></coverage>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a self-closing root followed by another root: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="10" covered="90"/></report><counter type="LINE" missed="1" covered="1"/>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: an element after the root closes: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="10" covered="90"/></report>trailing' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: text after the root closes: fails" 1 "$status" "$output"
+echo '<report name="e"><package name="p"><counter type="LINE" missed="10" covered="90"/></report></package>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: mismatched closing tags: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="10" covered="90"/></report' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a truncated closing tag: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="10" covered="90"/><!-- unterminated </report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: an unterminated comment: fails" 1 "$status" "$output"
+# A repeated attribute is not well-formed: keeping the last (or first) value would be a guess.
+for dup in 'missed="90" covered="10" missed="0"' 'missed="0" covered="10" covered="90"' \
+           'type="BRANCH" missed="0" covered="10" type="LINE"'; do
+  echo "<report name=\"e\"><counter type=\"LINE\" $dup/></report>" > "$d/jacoco.xml"
+  [ "${dup#type}" = "$dup" ] || echo "<report name=\"e\"><counter $dup/></report>" > "$d/jacoco.xml"
+  run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+  expect_status "jacoco: a repeated attribute fails closed ($dup)" 1 "$status" "$output"
+done
+echo '<report name="e" name="f"><counter type="LINE" missed="10" covered="90"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: a repeated attribute on any element fails closed" 1 "$status" "$output"
+rm -rf "$d"
+
+# The file name goes to awk on stdin: an operand like report=1.xml is an awk assignment.
+d="$(scratch)"
+echo '<report name="a"><counter type="LINE" missed="20" covered="80"/></report>' > "$d/report=1.xml"
+run "$d" "$ADAPT" --tool jacoco --input report=1.xml
+expect_status "jacoco: a file name containing '=' is read as a file" 0 "$status" "$output"
+expect_match "jacoco: '=' file name reads its own counter" '{"metric":"lines","percent":80}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+output="$(cd "$d" && sleep 1 | "$ADAPT" --tool jacoco --input report=1.xml 2>&1)"; status=$?
+expect_status "jacoco: '=' file name with an open stdin does not wait on stdin" 0 "$status" "$output"
+printf '%s' '<?xml version="1.0"?><report name="a"><counter type="LINE" missed="1" covered="3"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: one line with no trailing newline (as JaCoCo writes it)" 0 "$status" "$output"
+expect_match "jacoco: no trailing newline reads the counter" '{"metric":"lines","percent":75}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+printf '%s' '<report name="a"><counter type="LINE" missed="1" covered="3"/></report' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: truncated inside the last tag with no newline: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="100" covered="0"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: lines measured but none covered is 0%, not a failure" 0 "$status" "$output"
+expect_match "jacoco: 0% covered" '{"metric":"lines","percent":0}' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
 # ── auto-detection, both shapes and its own output ───────────────────────────
 d="$(scratch)"
 echo '{"totals": {"percent_covered": 77.25}}' > "$d/coverage-summary.json"
