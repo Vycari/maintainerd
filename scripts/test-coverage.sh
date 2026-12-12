@@ -129,6 +129,83 @@ run "$d" "$ADAPT" --tool llvm-cov --input coverage.json
 expect_status "llvm-cov percentage above 100: fails" 1 "$status" "$output"
 rm -rf "$d"
 
+# ── JaCoCo XML (Kotlin/Gradle: the jacoco plugin, or Kover's koverXmlReport) ───────
+# Nested counters (method, class, package) come first and must not be read: the number is
+# the one that is a direct child of <report>.
+d="$(scratch)"
+cat > "$d/jacoco.xml" <<'XML'
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!DOCTYPE report PUBLIC "-//JACOCO//DTD Report 1.1//EN" "report.dtd">
+<report name="app">
+  <sessioninfo id="host-1" start="1" dump="2"/>
+  <package name="ai/vycari/app">
+    <class name="ai/vycari/app/A" sourcefilename="A.kt">
+      <method name="&lt;init&gt;" desc="()V" line="3">
+        <counter type="INSTRUCTION" missed="0" covered="5"/>
+        <counter type="LINE" missed="0" covered="1"/>
+      </method>
+      <counter type="LINE" missed="9" covered="1"/>
+    </class>
+    <sourcefile name="A.kt">
+      <line nr="3" mi="0" ci="5" mb="0" cb="0"/>
+      <counter type="LINE" missed="9" covered="1"/>
+    </sourcefile>
+    <counter type="LINE" missed="9" covered="1"/>
+  </package>
+  <counter type="INSTRUCTION" missed="40" covered="160"/>
+  <counter type="BRANCH" missed="10" covered="10"/>
+  <counter type="LINE" missed="43" covered="157"/>
+  <counter type="METHOD" missed="5" covered="35"/>
+</report>
+XML
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco: exits 0" 0 "$status" "$output"
+expect_match "jacoco: takes the report's own LINE counter, not a nested one or another type" \
+  '{"metric":"lines","percent":78.5}' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -f "$d/coverage-summary.json"
+run "$d" "$ADAPT"
+expect_status "jacoco: discovers jacoco.xml and auto-detects it" 0 "$status" "$output"
+expect_match "jacoco: auto names the shape" "(jacoco)" "$output"
+run "$d" "$ADAPT"
+expect_status "jacoco beside its output: the retry succeeds too" 0 "$status" "$output"
+rm -rf "$d"
+
+# Kover's merged report and a one-line file with a fractional result.
+d="$(scratch)"; mkdir -p "$d/build/reports/kover"
+echo '<report name="k"><counter type="LINE" missed="5" covered="3"/></report>' > "$d/build/reports/kover/report.xml"
+run "$d" "$ADAPT"
+expect_status "jacoco: finds Kover's default report path" 0 "$status" "$output"
+expect_match "jacoco: keeps the fractional percentage" '{"metric":"lines","percent":37.5}' \
+  "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+# Fail closed.
+d="$(scratch)"
+echo '<report name="e"><counter type="LINE" missed="0" covered="0"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with no measured lines: fails rather than reporting 0" 1 "$status" "$output"
+expect_match "jacoco no lines: names the expected counter" 'type="LINE"' "$output"
+echo '<report name="e"><package name="p"><counter type="LINE" missed="1" covered="1"/></package></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with only nested counters: fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="1" covered="1"/><counter type="LINE" missed="2" covered="2"/></report>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco with two top-level LINE counters: fails rather than picking one" 1 "$status" "$output"
+echo '<coverage line-rate="0.9"><counter type="LINE" missed="1" covered="1"/></coverage>' > "$d/jacoco.xml"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco on another XML root (Cobertura): fails" 1 "$status" "$output"
+echo '<report name="e"><counter type="LINE" missed="1" covered="1"/>' > "$d/jacoco.xml"
+echo '{"totals": {"percent_covered": 50}}' > "$d/coverage.json"
+run "$d" "$ADAPT" --tool jacoco --input jacoco.xml
+expect_status "jacoco on a truncated report (never closed): fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool jacoco --input coverage.json
+expect_status "jacoco forced on a JSON file: fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool istanbul --input jacoco.xml
+expect_status "a JSON shape forced on an XML file: fails" 1 "$status" "$output"
+run "$d" "$ADAPT" --tool jacoco --input missing.xml
+expect_status "jacoco with no such file: fails" 1 "$status" "$output"
+rm -rf "$d"
+
 # ── auto-detection, both shapes and its own output ───────────────────────────
 d="$(scratch)"
 echo '{"totals": {"percent_covered": 77.25}}' > "$d/coverage-summary.json"

@@ -44,7 +44,7 @@ This plugin ships the two shell steps that make it work, both bash 3.2 + `jq`, n
 
 | Script | What it does |
 | --- | --- |
-| [`scripts/coverage-adapt.sh`](scripts/coverage-adapt.sh) | Normalizes pytest-cov (`.totals.percent_covered`), vitest/istanbul `json-summary` (`.total.lines.pct`) or `llvm-cov export` JSON (`.data[0].totals.lines.percent`) into the one shape every consumer reads: `{"metric": "lines", "percent": <float>}`. |
+| [`scripts/coverage-adapt.sh`](scripts/coverage-adapt.sh) | Normalizes pytest-cov (`.totals.percent_covered`), vitest/istanbul `json-summary` (`.total.lines.pct`), `llvm-cov export` JSON (`.data[0].totals.lines.percent`) or JaCoCo XML (the report's top-level `LINE` counter; Gradle `jacoco`, Kover) into the one shape every consumer reads: `{"metric": "lines", "percent": <float>}`. |
 | [`scripts/vendored-stamp-check.sh`](scripts/vendored-stamp-check.sh) | Compares the vendored coverage scripts' `# maintainerd-core: <version>` stamp with the loaded plugin's, and prints the re-copy command for a stale one. Report-only; `doctor` runs it. |
 | [`scripts/coverage-check.sh`](scripts/coverage-check.sh) | The gate. Fails the job when the measured percentage is below `coverage.floor`; equal passes. Fails closed on a missing, malformed or un-normalized summary. |
 
