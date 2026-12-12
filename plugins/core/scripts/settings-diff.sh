@@ -500,7 +500,9 @@ findings="$(jq -n \
              msg: "no active ruleset carries a merge_queue rule for \($branch)",
              fix: ("gh api --method POST \"repos/\($slug)/rulesets\" --input - <<'"'"'JSON'"'"'\n"
                   + ({ name: "merge queue", target: "branch", enforcement: "active",
-                       conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+                       conditions: { ref_name: { include: [ if ref_matches("~DEFAULT_BRANCH") then "~DEFAULT_BRANCH"
+                                                              else "refs/heads/" + $branch end ],
+                                                   exclude: [] } },
                        rules: [ { type: "merge_queue",
                                   parameters: { merge_method: ($e.mergeQueue.mergeMethod // "squash" | ascii_upcase),
                                                 grouping_strategy: "ALLGREEN", max_entries_to_build: ($e.mergeQueue.maxEntriesToBuild // 5),

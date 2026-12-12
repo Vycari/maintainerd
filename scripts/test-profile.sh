@@ -701,6 +701,15 @@ run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --rep
   --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excl-dflt.json" --labels "$d/labels-ok.json"
 expect_status "an exclude of ~DEFAULT_BRANCH excludes the live default (master)" 1
 expect_match  "so master has no queue" "no active ruleset carries a merge_queue rule for master"
+# The printed fix targets the branch being checked: ~DEFAULT_BRANCH only when that branch is
+# the live default, otherwise an explicit refs/heads/<branch>.
+run "$DIFF" --repo my-org/app --branch main --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "a ~DEFAULT_BRANCH queue does not cover main when the live default is master" 1
+expect_match  "so the fix names refs/heads/main" '"include":["refs/heads/main"]'
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excl-dflt.json" --labels "$d/labels-ok.json"
+expect_match  "and for the live default the fix keeps ~DEFAULT_BRANCH" '"include":["~DEFAULT_BRANCH"]'
 run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
   --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
 expect_status "a ~DEFAULT_BRANCH queue on a master-default repo does not cover main" 1
