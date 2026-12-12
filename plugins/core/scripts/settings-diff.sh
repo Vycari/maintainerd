@@ -450,18 +450,35 @@ findings="$(jq -n \
   # Does a ruleset apply to $branch? Its ref_name condition decides: `~ALL`, `~DEFAULT_BRANCH`
   # (the branch being checked when that is the repo'"'"'s live default_branch from --repo-settings,
   # as GitHub resolves it; the profile'"'"'s defaultBranch only when repo settings were not read),
-  # or a `refs/heads/`
-  # pattern where `*` stays inside one path segment and `**` crosses them (a `**/` that is a whole path
-  # segment also matches zero segments, as GitHub rulesets (File.fnmatch, FNM_PATHNAME) do); an exclude that
+  # or a `refs/heads/` pattern read the way GitHub reads it (glob_re below); an exclude that
   # matches wins. A ruleset with no ref_name condition is taken to cover every branch. Without
   # this, a queue on a release branch could be the one compared with the profile.
+  # One path segment of a ruleset pattern as a regex: `*` (or a run of them) stays inside the
+  # segment, `?` is one non-slash character, `[...]` is a class (`[!...]` negated), and every
+  # other character is literal.
+  def seg_re:
+    [ scan("\\[[^\\]/]+\\]|\\*+|.") ]
+    | map(if startswith("[") and length > 2 then
+            "[" + (.[1:-1] | if startswith("!") then "^" + .[1:] else . end
+                           | gsub("(?<c>[\\\\\\[])"; "\\\(.c)")) + "]"
+          elif startswith("*") then "[^/]*"
+          elif . == "?" then "[^/]"
+          else gsub("(?<c>[.+?^${}()|\\[\\]\\\\*])"; "\\\(.c)")
+          end)
+    | join("");
+  # A whole pattern, segment by segment, as GitHub rulesets read it (File.fnmatch with
+  # FNM_PATHNAME): a `**` that is a whole segment before a `/` matches zero or more segments;
+  # anywhere else `**` is the same as `*`.
+  def glob_re:
+    split("/") as $s | ($s | length) as $n
+    | reduce range(0; $n) as $i ("";
+        . + (if $s[$i] == "**" and $i < $n - 1 then "(.*/)?"
+             else ($s[$i] | seg_re) + (if $i < $n - 1 then "/" else "" end) end));
   def ref_matches($pat):
     ("refs/heads/" + $branch) as $ref
     | if $pat == "~ALL" then true
       elif $pat == "~DEFAULT_BRANCH" then $branch == (($repo | objects | .default_branch) // $e.defaultBranch // "main")
-      else ($pat | gsub("(?<c>[.+?^${}()|\\[\\]\\\\])"; "\\\(.c)")
-                 | gsub("(?<p>^|/)\\*\\*/"; "\(.p)\u0002") | gsub("\\*\\*"; "\u0001") | gsub("\\*"; "[^/]*")
-                 | gsub("\u0002"; "(.*/)?") | gsub("\u0001"; ".*")) as $re
+      else ($pat | glob_re) as $re
            | $ref | test("^" + $re + "$")
       end;
   def applies_to_branch:

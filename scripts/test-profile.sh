@@ -673,6 +673,20 @@ run "$DIFF" --repo my-org/app --branch release-main --effective "$d/eff-mq.json"
 expect_status "refs/heads/release-**/main does not cover release-main" 1
 expect_match  "so release-main has no queue" "no active ruleset carries a merge_queue rule for release-main"
 
+# Anywhere but a whole segment, `**` is just `*` and stays inside one segment; `?` is one
+# character and `[...]` a class, as in File.fnmatch.
+jq '.[0].conditions.ref_name.include = ["refs/heads/release-**"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-segstar.json"
+run "$DIFF" --repo my-org/app --branch release-a/b --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-segstar.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/release-** does not cross into release-a/b" 1
+expect_match  "so release-a/b has no queue" "no active ruleset carries a merge_queue rule for release-a/b"
+jq '.[0].conditions.ref_name.include = ["refs/heads/m?[a-z]n"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-qmark.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-qmark.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/m?[a-z]n covers main" 0
+
 # GitHub resolves ~DEFAULT_BRANCH against the repo's live default_branch, not the profile's
 # defaultBranch: a repo whose default is master (profile says main) is read that way.
 jq '.default_branch = "master"' "$d/repo-ok.json" > "$d/repo-master.json"
