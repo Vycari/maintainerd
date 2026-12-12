@@ -939,13 +939,16 @@ a second copy of the argument handling and the fail-closed rules is a second pla
 drift. JaCoCo is the one XML input: it is read with `awk` (the counter that is a direct child of
 `<report>`, since packages, classes and methods carry their own), so no XML tool is needed. A
 multi-module build must hand it **one** aggregated report (Kover's merged report, or a JaCoCo
-aggregation task); a report with no, or more than one, top-level `LINE` counter fails. `--tool` selects the format explicitly; the default detects it from the JSON's shape and
+aggregation task); a report with no, or more than one, top-level `LINE` counter fails. `--tool` selects the format explicitly; the default detects it from the file's shape and
 also recognizes its **own** output, so re-running the step is a no-op rather than an error.
 
 It fails, and writes nothing, on anything it cannot read with certainty — a missing file, malformed
 JSON, an unrecognized shape, a percentage outside 0–100, or istanbul's literal `"Unknown"` (what it
-writes when it measured no lines at all) llvm-cov's `lines.count` of 0 (which it reports as 0
-percent) and a JaCoCo report whose top-level `LINE` counter covers 0 lines. A coverage gate that guesses a number is worse than one that stops.
+writes when it measured no lines at all), llvm-cov's `lines.count` of 0 (which it reports as 0
+percent), a JaCoCo report whose top-level `LINE` counter measures 0 lines (`missed + covered` is 0;
+lines measured and none covered is a real 0%), and JaCoCo XML that is not one well-formed
+`<report>` document (a second root, mismatched or unterminated tags, a counter only inside a
+comment). A coverage gate that guesses a number is worse than one that stops.
 
 ### The gate
 

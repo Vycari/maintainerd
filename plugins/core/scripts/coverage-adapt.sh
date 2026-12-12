@@ -156,35 +156,112 @@ try_shape() {
 
 # JaCoCo: the percentage is the report element's OWN top-level LINE counter, the one that
 # is a direct child of <report>. Counters nest (package, class, method, sourcefile), so a
-# plain grep for type="LINE" would read the first method's. Tags are split on "<" and
-# nesting is tracked, which needs no XML tool. Prints "<missed> <covered>" for exactly one
-# top-level LINE counter in a <report> root, and nothing otherwise, so a malformed, empty
-# or ambiguous report fails closed. A total of 0 lines is "nothing measured", not "0%".
+# plain grep for type="LINE" would read the first method's. The file is tokenized rather
+# than split on "<", so no XML tool is needed and the parse is still a real one: comments,
+# CDATA, processing instructions and the DOCTYPE are skipped whole (a counter inside a
+# comment is not a counter), a tag ends at the first ">" outside quotes, every attribute
+# must parse, closing tags must match their opening tags, and there is exactly one root
+# element with nothing but whitespace, comments and PIs after it. Anything else is
+# malformed and prints nothing. Prints "<missed> <covered>" for exactly one top-level LINE
+# counter in a <report> root, and nothing otherwise, so a malformed, empty or ambiguous
+# report fails closed. A total of 0 lines is "nothing measured", not "0%".
+#
+# The file is fed on stdin, never as an awk operand: awk treats an operand that looks like
+# `name=value` (report=1.xml) as a variable assignment and would then read stdin instead.
+# A newline is appended because records end at ">" and a file that ends on its final ">"
+# would otherwise never hand that ">" back; trailing whitespace is harmless after the root.
 jacoco_percent() {
-  awk '
-    BEGIN { RS = "<"; depth = 0; n = 0; root = "" }
-    NR == 1 { next }
-    {
-      tag = $0; sub(/>.*/, "", tag)
-      c = substr(tag, 1, 1)
-      if (c == "?" || c == "!") next
-      if (c == "/") { depth--; next }
-      name = tag; sub(/[ \t\r\n\/].*/, "", name)
-      if (depth == 0 && root == "") root = name
-      if (name == "counter" && depth == 1 && root == "report" && tag ~ /type="LINE"/) {
-        m = tag; cv = tag
-        if (match(m, /missed="[0-9]+"/) && match(cv, /covered="[0-9]+"/)) {
-          match(m, /missed="[0-9]+"/);  missed = substr(m, RSTART + 8, RLENGTH - 9)
-          match(cv, /covered="[0-9]+"/); covered = substr(cv, RSTART + 9, RLENGTH - 10)
-          n++
-        }
-      }
-      if (tag !~ /\/$/) depth++
+  { cat < "$input"; printf '\n'; } | awk '
+    BEGIN {
+      q = sprintf("%c", 39)
+      ws = "[ \t\r\n]"
+      attr_re = "^" ws "+[A-Za-z_:][-A-Za-z0-9_:.]*" ws "*=" ws "*(\"[^\"]*\"|" q "[^" q "]*" q ")"
+      RS = ">"; depth = 0; n = 0; root = ""; rootdone = 0; bad = 0; buf = ""
     }
+    function fail() { bad = 1; exit }
+    # Character text between tokens: only whitespace is allowed outside the root element.
+    function text(t) { if (depth == 0 && t ~ /[^ \t\r\n]/) fail() }
+    # Length of the tag starting at s[1] == "<", ending at the first ">" outside quotes
+    # (and, for a DOCTYPE, outside its [internal subset]); 0 if it is not complete yet.
+    function tag_len(s, i, c, quote, br) {
+      quote = ""; br = 0
+      for (i = 2; i <= length(s); i++) {
+        c = substr(s, i, 1)
+        if (quote != "") { if (c == quote) quote = ""; continue }
+        if (c == "\"" || c == q) quote = c
+        else if (c == "[") br++
+        else if (c == "]") br--
+        else if (c == ">" && br <= 0) return i
+      }
+      return 0
+    }
+    function element(tag, name, rest, a, key, val, closing, selfclose, typ, mi, cv) {
+      closing = (substr(tag, 1, 1) == "/")
+      if (closing) {
+        name = substr(tag, 2); sub(ws "+$", "", name)
+        if (depth == 0 || name != stack[depth]) fail()
+        depth--
+        if (depth == 0) rootdone = 1
+        return
+      }
+      selfclose = (tag ~ /\/$/)
+      if (selfclose) tag = substr(tag, 1, length(tag) - 1)
+      name = tag; sub(ws ".*", "", name)
+      if (name !~ /^[A-Za-z_:][-A-Za-z0-9_:.]*$/) fail()
+      if (depth == 0) { if (rootdone) fail(); root = name }
+      rest = substr(tag, length(name) + 1)
+      typ = ""; mi = ""; cv = ""
+      while (match(rest, attr_re)) {
+        a = substr(rest, RSTART, RLENGTH); rest = substr(rest, RSTART + RLENGTH)
+        sub("^" ws "+", "", a)
+        key = a; sub(ws "*=.*", "", key)
+        val = a; sub("^[^=]*=" ws "*", "", val); val = substr(val, 2, length(val) - 2)
+        if (key == "type") typ = val
+        else if (key == "missed") mi = val
+        else if (key == "covered") cv = val
+      }
+      if (rest ~ /[^ \t\r\n]/) fail()
+      if (name == "counter" && depth == 1 && root == "report" && typ == "LINE") {
+        if (mi !~ /^[0-9]+$/ || cv !~ /^[0-9]+$/) fail()
+        missed = mi; covered = cv; n++
+      }
+      if (selfclose) { if (depth == 0) rootdone = 1 }
+      else stack[++depth] = name
+    }
+    # Consume every complete token in buf; leave an incomplete one for the next record.
+    function drain(  p, s, e, body) {
+      while (buf != "") {
+        p = index(buf, "<")
+        if (p == 0) { text(buf); buf = ""; return }
+        if (p > 1) { text(substr(buf, 1, p - 1)); buf = substr(buf, p) }
+        if (substr(buf, 1, 4) == "<!--") {
+          e = index(substr(buf, 5), "-->"); if (e == 0) return
+          buf = substr(buf, 4 + e + 3); continue
+        }
+        if (substr(buf, 1, 9) == "<![CDATA[") {
+          if (depth == 0) fail()
+          e = index(substr(buf, 10), "]]>"); if (e == 0) return
+          buf = substr(buf, 9 + e + 3); continue
+        }
+        if (substr(buf, 1, 2) == "<?") {
+          e = index(substr(buf, 3), "?>"); if (e == 0) return
+          buf = substr(buf, 2 + e + 2); continue
+        }
+        e = tag_len(buf); if (e == 0) return
+        body = substr(buf, 2, e - 2); buf = substr(buf, e + 1)
+        if (substr(body, 1, 1) == "!") { if (root != "") fail(); continue }
+        element(body)
+      }
+    }
+    # Records end at ">", not at newlines: JaCoCo writes its whole report on one line, and a
+    # line-sized buffer would make the scan quadratic. The ">" each record lost is put back
+    # in front of the next, so a tag is only complete once the record after it arrives.
+    { if (NR > 1) buf = buf ">"; buf = buf $0; drain() }
     END {
-      if (root == "report" && depth == 0 && n == 1 && missed + covered > 0)
+      if (bad || buf ~ /[^ \t\r\n]/) exit 1
+      if (root == "report" && rootdone && depth == 0 && n == 1 && missed + covered > 0)
         printf "%d %d\n", missed, covered
-    }' "$input"
+    }'
 }
 
 case "$tool" in
