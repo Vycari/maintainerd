@@ -649,6 +649,21 @@ run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/r
 expect_status "~ALL covers the default branch, so that queue is compared" 1
 expect_match  "and its tuning is drift" "max entries to build is 5, profile wants 2"
 
+# `**/` matches zero or more segments (GitHub's File.fnmatch with FNM_PATHNAME), so
+# refs/heads/**/* and refs/heads/**/main both cover a top-level main.
+jq '[.[1]] | .[0].conditions.ref_name.include = ["refs/heads/**/*"]' \
+  "$d/rules-mq-release-first.json" > "$d/rules-mq-globstar.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-globstar.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/**/* covers main" 0
+expect_no_match "so no duplicate queue ruleset is proposed" "no active ruleset carries a merge_queue rule"
+jq '.[0].conditions.ref_name = {"include": ["~ALL"], "exclude": ["refs/heads/**/main"]}' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-globstar-excl.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-globstar-excl.json" --labels "$d/labels-ok.json"
+expect_status "an exclude of refs/heads/**/main excludes main" 1
+expect_match  "so main has no queue" "no active ruleset carries a merge_queue rule for main"
+
 # GitHub resolves ~DEFAULT_BRANCH against the repo's live default_branch, not the profile's
 # defaultBranch: a repo whose default is master (profile says main) is read that way.
 jq '.default_branch = "master"' "$d/repo-ok.json" > "$d/repo-master.json"
