@@ -108,7 +108,17 @@ errors="$(jq -r --argjson known "$KNOWN_VERSION" --argjson resolvable "$RESOLVAB
               + ( if ($b.mergeQueue | has("mergeMethod"))
                      and ((($b.mergeQueue.mergeMethod | type) != "string")
                           or (($b.mergeQueue.mergeMethod | ascii_downcase) as $m | ["squash","merge","rebase"] | index([$m]) | not))
-                    then ["\($where).mergeQueue.mergeMethod must be one of SQUASH, MERGE, REBASE"] else [] end ) )
+                    then ["\($where).mergeQueue.mergeMethod must be one of SQUASH, MERGE, REBASE"] else [] end )
+              + ( if ($b.mergeQueue | has("maxEntriesToBuild"))
+                     and ((($b.mergeQueue.maxEntriesToBuild | type) != "number")
+                          or ($b.mergeQueue.maxEntriesToBuild != ($b.mergeQueue.maxEntriesToBuild | floor))
+                          or ($b.mergeQueue.maxEntriesToBuild < 1) or ($b.mergeQueue.maxEntriesToBuild > 100))
+                    then ["\($where).mergeQueue.maxEntriesToBuild must be an integer from 1 to 100"] else [] end )
+              + ( if ($b.mergeQueue | has("checkTimeoutMinutes"))
+                     and ((($b.mergeQueue.checkTimeoutMinutes | type) != "number")
+                          or ($b.mergeQueue.checkTimeoutMinutes != ($b.mergeQueue.checkTimeoutMinutes | floor))
+                          or ($b.mergeQueue.checkTimeoutMinutes < 1) or ($b.mergeQueue.checkTimeoutMinutes > 360))
+                    then ["\($where).mergeQueue.checkTimeoutMinutes must be an integer from 1 to 360"] else [] end ) )
             else [] end )
         # Typed per sub-key: jq reads any string as true, so `"enabled": "false"` would
         # otherwise validate and then silently mean the opposite of what it says.

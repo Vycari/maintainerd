@@ -582,6 +582,183 @@ fi
 expect_match "and the checks the profile adds without a pin are called out" \
   "with no pin — any app could satisfy those"
 
+# ── merge queue tuning: maxEntriesToBuild / checkTimeoutMinutes ──────────────────
+jq '.effective.mergeQueue.maxEntriesToBuild = 2 | .effective.mergeQueue.checkTimeoutMinutes = 360' "$d/eff-app.json" > "$d/eff-mq.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-none.json" --labels "$d/labels-ok.json"
+expect_match "a created queue ruleset takes max_entries_to_build from the profile" '"max_entries_to_build":2'
+expect_match "and check_response_timeout_minutes" '"check_response_timeout_minutes":360'
+run "$DIFF" --repo my-org/app --effective "$d/eff-app.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-none.json" --labels "$d/labels-ok.json"
+expect_match "keys the profile does not set keep the defaults (5)" '"max_entries_to_build":5'
+expect_match "and 60" '"check_response_timeout_minutes":60'
+
+cat > "$d/rules-mq-default.json" <<'JSON'
+[{"id": 1, "enforcement": "active",
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 5, "check_response_timeout_minutes": 60}}]}]
+JSON
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-default.json" --labels "$d/labels-ok.json"
+expect_status "an existing queue that differs from the profile's tuning is drift" 1
+expect_match  "max entries to build is named" "max entries to build is 5, profile wants 2"
+expect_match  "so is the check timeout" "check timeout (minutes) is 60, profile wants 360"
+cat > "$d/rules-mq-match.json" <<'JSON'
+[{"id": 1, "enforcement": "active",
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 2, "check_response_timeout_minutes": 360}}]}]
+JSON
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-match.json" --labels "$d/labels-ok.json"
+expect_status "an existing queue that matches is conformant" 0
+run "$DIFF" --repo my-org/app --effective "$d/eff-app.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-default.json" --labels "$d/labels-ok.json"
+expect_status "a profile that does not name the tuning has no opinion on it" 0
+
+# Only a ruleset that covers the branch being checked counts: a release-branch queue listed
+# first must not be the one the profile is compared with, nor stand in for a missing one.
+cat > "$d/rules-mq-release-first.json" <<'JSON'
+[{"id": 7, "enforcement": "active",
+  "conditions": {"ref_name": {"include": ["refs/heads/release/*"], "exclude": []}},
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "MERGE", "max_entries_to_build": 5, "check_response_timeout_minutes": 60}}]},
+ {"id": 8, "enforcement": "active",
+  "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+  "rules": [{"type": "merge_queue", "parameters": {"merge_method": "SQUASH", "max_entries_to_build": 2, "check_response_timeout_minutes": 360}}]}]
+JSON
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-release-first.json" --labels "$d/labels-ok.json"
+expect_status "a release-branch queue listed first is not the default branch's queue" 0
+expect_no_match "so its tuning is not reported" "max entries to build is 5"
+expect_no_match "nor its merge method" "merges with MERGE"
+jq '.[1].conditions.ref_name.include = ["refs/heads/main"]' "$d/rules-mq-release-first.json" > "$d/rules-mq-refname.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-refname.json" --labels "$d/labels-ok.json"
+expect_status "a queue named by refs/heads/<default> is the one compared" 0
+jq '.[1].conditions.ref_name.exclude = ["refs/heads/main"]' "$d/rules-mq-release-first.json" > "$d/rules-mq-excluded.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excluded.json" --labels "$d/labels-ok.json"
+expect_status "a ruleset that excludes the default branch does not cover it" 1
+expect_match  "so the default branch has no queue" "no active ruleset carries a merge_queue rule for main"
+jq '[.[0]]' "$d/rules-mq-release-first.json" > "$d/rules-mq-release-only.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-release-only.json" --labels "$d/labels-ok.json"
+expect_status "a queue on a release branch only is not a queue on the default branch" 1
+expect_match  "and is reported as missing" "no active ruleset carries a merge_queue rule for main"
+jq '.[0].conditions.ref_name.include = ["~ALL"] | .[1].conditions.ref_name.include = ["refs/heads/**"]' \
+  "$d/rules-mq-release-first.json" > "$d/rules-mq-all.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-all.json" --labels "$d/labels-ok.json"
+expect_status "~ALL covers the default branch, so that queue is compared" 1
+expect_match  "and its tuning is drift" "max entries to build is 5, profile wants 2"
+
+# `**/` matches zero or more segments (GitHub's File.fnmatch with FNM_PATHNAME), so
+# refs/heads/**/* and refs/heads/**/main both cover a top-level main.
+jq '[.[1]] | .[0].conditions.ref_name.include = ["refs/heads/**/*"]' \
+  "$d/rules-mq-release-first.json" > "$d/rules-mq-globstar.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-globstar.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/**/* covers main" 0
+expect_no_match "so no duplicate queue ruleset is proposed" "no active ruleset carries a merge_queue rule"
+jq '.[0].conditions.ref_name = {"include": ["~ALL"], "exclude": ["refs/heads/**/main"]}' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-globstar-excl.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-globstar-excl.json" --labels "$d/labels-ok.json"
+expect_status "an exclude of refs/heads/**/main excludes main" 1
+expect_match  "so main has no queue" "no active ruleset carries a merge_queue rule for main"
+
+# A `**/` inside a segment is not a zero-segment wildcard: its slash stays required, so
+# refs/heads/release-**/main does not cover a branch named release-main.
+jq '.[0].conditions.ref_name.include = ["refs/heads/release-**/main"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-midstar.json"
+run "$DIFF" --repo my-org/app --branch release-main --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-midstar.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/release-**/main does not cover release-main" 1
+expect_match  "so release-main has no queue" "no active ruleset carries a merge_queue rule for release-main"
+
+# Anywhere but a whole segment, `**` is just `*` and stays inside one segment; `?` is one
+# character and `[...]` a class, as in File.fnmatch.
+jq '.[0].conditions.ref_name.include = ["refs/heads/release-**"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-segstar.json"
+run "$DIFF" --repo my-org/app --branch release-a/b --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-segstar.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/release-** does not cross into release-a/b" 1
+expect_match  "so release-a/b has no queue" "no active ruleset carries a merge_queue rule for release-a/b"
+jq '.[0].conditions.ref_name.include = ["refs/heads/m?[a-z]n"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-qmark.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-qmark.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/m?[a-z]n covers main" 0
+# A class never matches a slash, negated or ranged, as in File.fnmatch with FNM_PATHNAME.
+for cls in '[!a]' '[^a]' '[.-0]'; do
+  jq --arg p "refs/heads/release${cls}main" '.[0].conditions.ref_name.include = [$p]' \
+    "$d/rules-mq-globstar.json" > "$d/rules-mq-classslash.json"
+  run "$DIFF" --repo my-org/app --branch release/main --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+    --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-classslash.json" --labels "$d/labels-ok.json"
+  expect_status "refs/heads/release${cls}main does not cover release/main" 1
+  expect_match  "so release/main has no queue (${cls})" "no active ruleset carries a merge_queue rule for release/main"
+done
+jq '.[0].conditions.ref_name.include = ["refs/heads/release[!a]main"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-classok.json"
+run "$DIFF" --repo my-org/app --branch release-main --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-classok.json" --labels "$d/labels-ok.json"
+expect_status "refs/heads/release[!a]main still covers release-main" 0
+
+# A class fnmatch accepts but the regex engine refuses, on an unrelated ruleset, must not
+# abort the audit.
+jq '. + [{"name": "odd", "target": "branch", "enforcement": "active",
+          "conditions": {"ref_name": {"include": ["refs/heads/a[!]b", "refs/heads/[z-a]"], "exclude": []}},
+          "rules": [{"type": "deletion"}]}]' "$d/rules-mq-globstar.json" > "$d/rules-mq-badclass.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-badclass.json" --labels "$d/labels-ok.json"
+expect_status "a regex-invalid class on an unrelated ruleset does not abort the audit" 0
+jq '.[0].conditions.ref_name.include = ["refs/heads/[z-a]", "refs/heads/main"]' \
+  "$d/rules-mq-globstar.json" > "$d/rules-mq-badclass-mq.json"
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-ok.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-badclass-mq.json" --labels "$d/labels-ok.json"
+expect_status "nor on the queue's own ruleset, whose other pattern still covers main" 0
+
+# GitHub resolves ~DEFAULT_BRANCH against the repo's live default_branch, not the profile's
+# defaultBranch: a repo whose default is master (profile says main) is read that way.
+jq '.default_branch = "master"' "$d/repo-ok.json" > "$d/repo-master.json"
+jq '[.[1]]' "$d/rules-mq-release-first.json" > "$d/rules-mq-dflt-only.json"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "~DEFAULT_BRANCH covers the live default (master) even when the profile says main" 0
+expect_no_match "so no duplicate queue ruleset is proposed" "no active ruleset carries a merge_queue rule"
+jq '.[0].conditions.ref_name = {"include": ["~ALL"], "exclude": ["~DEFAULT_BRANCH"]}' \
+  "$d/rules-mq-dflt-only.json" > "$d/rules-mq-excl-dflt.json"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excl-dflt.json" --labels "$d/labels-ok.json"
+expect_status "an exclude of ~DEFAULT_BRANCH excludes the live default (master)" 1
+expect_match  "so master has no queue" "no active ruleset carries a merge_queue rule for master"
+# The printed fix targets the branch being checked: ~DEFAULT_BRANCH only when that branch is
+# the live default, otherwise an explicit refs/heads/<branch>.
+run "$DIFF" --repo my-org/app --branch main --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "a ~DEFAULT_BRANCH queue does not cover main when the live default is master" 1
+expect_match  "so the fix names refs/heads/main" '"include":["refs/heads/main"]'
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-excl-dflt.json" --labels "$d/labels-ok.json"
+expect_match  "and for the live default the fix keeps ~DEFAULT_BRANCH" '"include":["~DEFAULT_BRANCH"]'
+run "$DIFF" --repo my-org/app --effective "$d/eff-mq.json" --repo-settings "$d/repo-master.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "a ~DEFAULT_BRANCH queue on a master-default repo does not cover main" 1
+expect_match  "so main is reported without one" "no active ruleset carries a merge_queue rule for main"
+run "$DIFF" --repo my-org/app --branch master --effective "$d/eff-mq.json" \
+  --protection "$d/prot-ok.json" --rulesets "$d/rules-mq-dflt-only.json" --labels "$d/labels-ok.json"
+expect_status "without repo settings ~DEFAULT_BRANCH falls back to the profile's defaultBranch" 1
+
+jq '.defaults.mergeQueue.maxEntriesToBuild = 0' "$EXAMPLE" > "$d/mq-max0.json"
+run "$RESOLVE" --profile "$d/mq-max0.json" --repo my-org/app --language shell
+expect_status "maxEntriesToBuild out of range is rejected" 1
+expect_match  "naming it" 'defaults.mergeQueue.maxEntriesToBuild must be an integer from 1 to 100'
+jq '.defaults.mergeQueue.checkTimeoutMinutes = "60"' "$EXAMPLE" > "$d/mq-to-str.json"
+run "$RESOLVE" --profile "$d/mq-to-str.json" --repo my-org/app --language shell
+expect_status "a string checkTimeoutMinutes is rejected" 1
+expect_match  "naming it" 'defaults.mergeQueue.checkTimeoutMinutes must be an integer from 1 to 360'
+jq '.defaults.mergeQueue.maxEntriesToBuild = 2 | .defaults.mergeQueue.checkTimeoutMinutes = 360' "$EXAMPLE" > "$d/mq-ok.json"
+run "$RESOLVE" --profile "$d/mq-ok.json" --repo my-org/app --language shell
+expect_status "valid tuning resolves" 0
+expect_jq "and lands in the effective block" '.effective.mergeQueue.maxEntriesToBuild == 2 and .effective.mergeQueue.checkTimeoutMinutes == 360'
+
 # ── floors: stricter than the profile is conformant on a listed key ─────────────
 jq '.enforce_admins.enabled = true' "$d/prot-ok.json" > "$d/prot-strict.json"
 jq '.effective.protectionFloors = ["enforceAdmins"]' "$d/eff-app.json" > "$d/eff-floor.json"

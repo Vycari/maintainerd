@@ -447,33 +447,90 @@ findings="$(jq -n \
     end;
 
   # ── merge queue: a ruleset rule, not a protection key ──────────────────────
+  # Does a ruleset apply to $branch? Its ref_name condition decides: `~ALL`, `~DEFAULT_BRANCH`
+  # (the branch being checked when that is the repo'"'"'s live default_branch from --repo-settings,
+  # as GitHub resolves it; the profile'"'"'s defaultBranch only when repo settings were not read),
+  # or a `refs/heads/` pattern read the way GitHub reads it (glob_re below); an exclude that
+  # matches wins. A ruleset with no ref_name condition is taken to cover every branch. Without
+  # this, a queue on a release branch could be the one compared with the profile.
+  # One path segment of a ruleset pattern as a regex: `*` (or a run of them) stays inside the
+  # segment, `?` is one non-slash character, `[...]` is a class (`[!...]` negated), and every
+  # other character is literal.
+  def seg_re:
+    [ scan("\\[[^\\]/]+\\]|\\*+|.") ]
+    | map(if startswith("[") and length > 2 then
+            "(?!/)[" + (.[1:-1] | if startswith("!") then "^" + .[1:] else . end
+                           | gsub("(?<c>[\\\\\\[])"; "\\\(.c)")) + "]"
+          elif startswith("*") then "[^/]*"
+          elif . == "?" then "[^/]"
+          else gsub("(?<c>[.+?^${}()|\\[\\]\\\\*])"; "\\\(.c)")
+          end)
+    | join("");
+  # A whole pattern, segment by segment, as GitHub rulesets read it (File.fnmatch with
+  # FNM_PATHNAME): a `**` that is a whole segment before a `/` matches zero or more segments;
+  # anywhere else `**` is the same as `*`.
+  def glob_re:
+    split("/") as $s | ($s | length) as $n
+    | reduce range(0; $n) as $i ("";
+        . + (if $s[$i] == "**" and $i < $n - 1 then "(.*/)?"
+             else ($s[$i] | seg_re) + (if $i < $n - 1 then "/" else "" end) end));
+  def ref_matches($pat):
+    ("refs/heads/" + $branch) as $ref
+    | if $pat == "~ALL" then true
+      elif $pat == "~DEFAULT_BRANCH" then $branch == (($repo | objects | .default_branch) // $e.defaultBranch // "main")
+      else ($pat | glob_re) as $re
+           # A bracket class fnmatch accepts but the regex engine refuses ([!], [z-a]) must not
+           # abort the whole audit: such a pattern is compared as literal text instead.
+           | $ref | (try test("^" + $re + "$") catch ($ref == $pat))
+      end;
+  def applies_to_branch:
+    (.conditions.ref_name // null) as $c
+    | if $c == null then true
+      else ([ ($c.include // [])[] | select(ref_matches(.)) ] | length > 0)
+           and ([ ($c.exclude // [])[] | select(ref_matches(.)) ] | length == 0)
+      end;
+
   def merge_queue_findings:
     if ($e.mergeQueue | not) or ($e.mergeQueue.enabled | not) then []
     elif $rules == null then
       [{ sev: "SKIP", section: "mergeQueue", msg: "rulesets not read — couldn'"'"'t verify the merge queue" }]
     else
-      ( [ $rules[] | select(.enforcement == "active") | .rules[]? | select(.type == "merge_queue") ] ) as $mq
+      ( [ $rules[] | select(.enforcement == "active") | select((.target // "branch") == "branch")
+          | select(any(.rules[]?; .type == "merge_queue")) | select(applies_to_branch)
+          | .rules[]? | select(.type == "merge_queue") ] ) as $mq
       | if ($mq | length) == 0 then
           [{ sev: "FAIL", section: "mergeQueue",
              msg: "no active ruleset carries a merge_queue rule for \($branch)",
              fix: ("gh api --method POST \"repos/\($slug)/rulesets\" --input - <<'"'"'JSON'"'"'\n"
                   + ({ name: "merge queue", target: "branch", enforcement: "active",
-                       conditions: { ref_name: { include: ["~DEFAULT_BRANCH"], exclude: [] } },
+                       conditions: { ref_name: { include: [ if ref_matches("~DEFAULT_BRANCH") then "~DEFAULT_BRANCH"
+                                                              else "refs/heads/" + $branch end ],
+                                                   exclude: [] } },
                        rules: [ { type: "merge_queue",
                                   parameters: { merge_method: ($e.mergeQueue.mergeMethod // "squash" | ascii_upcase),
-                                                grouping_strategy: "ALLGREEN", max_entries_to_build: 5,
+                                                grouping_strategy: "ALLGREEN", max_entries_to_build: ($e.mergeQueue.maxEntriesToBuild // 5),
                                                 min_entries_to_merge: 1, max_entries_to_merge: 5,
                                                 min_entries_to_merge_wait_minutes: 5,
-                                                check_response_timeout_minutes: 60 } } ] } | tojson)
+                                                check_response_timeout_minutes: ($e.mergeQueue.checkTimeoutMinutes // 60) } } ] } | tojson)
                   + "\nJSON") }]
         else
           ( $mq[0].parameters.merge_method // "" | ascii_upcase ) as $have
           | ( $e.mergeQueue.mergeMethod // "squash" | ascii_upcase ) as $want
-          | if $have == $want then []
-            else [{ sev: "FAIL", section: "mergeQueue",
-                    msg: "the merge queue merges with \($have), profile wants \($want)",
-                    fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" }]
-            end
+          | ( [ if $have == $want then empty
+                else { sev: "FAIL", section: "mergeQueue",
+                       msg: "the merge queue merges with \($have), profile wants \($want)",
+                       fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" } end ]
+              # Only a value the profile names is held; an unset key is no opinion, so an
+              # the existing ruleset tuning is not reported as drift.
+              + [ ( [ { key: "maxEntriesToBuild", param: "max_entries_to_build", label: "max entries to build" },
+                    { key: "checkTimeoutMinutes", param: "check_response_timeout_minutes", label: "check timeout (minutes)" } ][]
+                  | . as $k
+                  | select(($e.mergeQueue | has($k.key)) and ($e.mergeQueue[$k.key] != null))
+                  | ( $mq[0].parameters[$k.param] ) as $got
+                  | select($got != $e.mergeQueue[$k.key])
+                  | { sev: "FAIL", section: "mergeQueue",
+                      msg: "the merge queue \($k.label) is \($got // "unset"), profile wants \($e.mergeQueue[$k.key])",
+                      fix: "edit the ruleset that carries the merge_queue rule: gh api --method PUT \"repos/\($slug)/rulesets/<id>\"" } ) ] )
         end
     end;
 
