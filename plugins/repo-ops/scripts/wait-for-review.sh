@@ -882,6 +882,11 @@ REVIEWS_QUERY='query($owner:String!,$name:String!,$number:Int!,$endCursor:String
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     reviews(first:100,after:$endCursor){pageInfo{hasNextPage endCursor}
       nodes{author{login} body submittedAt lastEditedAt updatedAt}}}}}'
+# Every editor of the PR description (vr-only's last read): the final reviewer's bots publish a
+# score by editing it (rung a), so one among them means the final reviewer has been there.
+EDITS_QUERY='query($owner:String!,$name:String!,$number:Int!){
+  repository(owner:$owner,name:$name){pullRequest(number:$number){
+    userContentEdits(first:100){pageInfo{hasNextPage} nodes{editor{login}}}}}}'
 
 # no_rereview_request <cutoff-epoch> <mention> — true when every place a person can ask the final
 # reviewer for a round was read and none holds the mention, by anyone but the reviewers
@@ -912,7 +917,16 @@ no_rereview_request() {
                  | ($d | length) == 0 or any($d[]; . == null) or ($d | max) >= $cut))
      | length == 0)
     and ($nobot == "" or (map(select((.login | '"$NORM_LOGIN"') as $a
-                                     | any($gate[] | '"$NORM_LOGIN"'; . == $a))) | length == 0))' >/dev/null 2>&1
+                                     | any($gate[] | '"$NORM_LOGIN"'; . == $a))) | length == 0))' >/dev/null 2>&1 || return 1
+  [ -n "$nobot" ] || return 0
+  # nobot reads the description's editors last: a score the final reviewer wrote there (rung a) shows
+  # as its bot among them, whenever it landed. A list too long to read whole is "doubtful".
+  raw="$(gh api graphql -f query="$EDITS_QUERY" -F owner="$OWNER" -F name="$NAME" -F number="$WAIT_PR" 2>/dev/null)" || return 1
+  printf '%s' "$raw" | jq -e --argjson gate "$BOTS_JSON" '
+    .data.repository.pullRequest.userContentEdits as $e
+    | ($e.pageInfo.hasNextPage == false) and ($e.nodes | type) == "array"
+      and ([$e.nodes[] | (.editor.login // "") | '"$NORM_LOGIN"'] as $ed
+           | all($gate[] | '"$NORM_LOGIN"'; . as $g | all($ed[]; . != $g)))' >/dev/null 2>&1
 }
 
 # verified_by_first_line <scores> <head> — a verified hand-off (first-line mode only; foreman's
@@ -1090,13 +1104,16 @@ vr_only_by_first_line() {
       and ([$p[].commits.nodes[]?.commit.checkSuites]
            | all(.pageInfo.hasNextPage != true and all(.nodes[]?; .checkRuns.pageInfo.hasNextPage != true))
            and ([.[].nodes[]? | select((.app.slug // "") as $s | any($bots[]; . == $s))
-                 | .checkRuns.nodes[]? | select(.name == $name)] | length == 0))' >/dev/null 2>&1 || return 1
+                 | .checkRuns.nodes[]? | select(.name == $name)] | length == 0)
+      and ([$p[].userContentEdits.nodes[]? | (.editor.login // "") | '"$NORM_LOGIN"']
+           | all(. as $e | all($bots[] | '"$NORM_LOGIN"'; . != $e))))' >/dev/null 2>&1 || return 1
   [ -z "$(scores_of "$now_pr" "$gql" "$head")" ] || return 1
   # Read last, right before approving: any request by a person, at any time, in an issue comment, a
   # review or an inline comment. No score exists, so none has been answered (cutoff 0). A request
   # posted while the reads above ran is still seen here.
   # The same read holds every item by the final reviewer's bots: a VR-only PR has none, so one that
-  # landed after the score check above (a score included) is never approved over.
+  # landed after the score check above (a score included) is never approved over. That covers the
+  # description too: its editors are read last, and none may be one of those bots (rung a).
   no_rereview_request 0 "$mention" nobot || return 1
   COVERED_NOTE="  vr-only: no final review (${size} changed lines, under review.firstLine.vrOnlyMaxLines $FL_VRONLY_MAX); the first-line reviewer was the only reviewer on ${head:0:7}"
   return 0

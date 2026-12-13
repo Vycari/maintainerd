@@ -95,6 +95,16 @@ case "$1 $2" in
   "api graphql")
     # The verified read's reviews query: the "reviewsgql" fixture, else the PR fixture's reviews as
     # they stand now (with their edit times).
+    # The description's editors (vr-only's last read): the "edits" fixture, else the threads
+    # fixture's last editor as it stands now.
+    case "$*" in *"userContentEdits(first:100"*)
+      if ls "$STUB_DIR"/edits* >/dev/null 2>&1; then serve edits; exit $?; fi
+      f="$STUB_DIR/threads"; [ -f "$f" ] || f="$(ls "$STUB_DIR"/threads.[0-9]* 2>/dev/null | sort | tail -n 1)"
+      jq -s -c '{data: {repository: {pullRequest: {userContentEdits: {pageInfo: {hasNextPage: false},
+        nodes: ([.[].data.repository.pullRequest.userContentEdits.nodes[]?] | .[:1])}}}}}' "$f"
+      exit 0
+      ;;
+    esac
     case "$*" in *"reviews(first:100"*)
       if ls "$STUB_DIR"/reviewsgql* >/dev/null 2>&1; then serve reviewsgql; exit $?; fi
       jq -c '{data: {repository: {pullRequest: {reviews: {pageInfo: {hasNextPage: false, endCursor: null},
@@ -1815,6 +1825,25 @@ printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.ne
 chmod +x "$STUB_DIR/gatehook"
 run_tool "$WFR" 7 "${FAST[@]}"
 expect_not_approved "vr-only: a bot score that appears only during the final check-run read -> not approved"
+# A description score that lands between the last PR read and the check-run read: the GraphQL read
+# names the bot as the description's editor, and the editors are read again last (VR-ffec2b76 r6).
+vro_case vro-body-score-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\nt="%s/threads"\njq -c %q "$t" >"$t.new" && mv "$t.new" "$t"\n' \
+  "$STUB_DIR" ".body = $(jq -Rs . <<<"intro<!-- greptile_comment -->
+$(greptile_text 3/5 bbbbbbb)
+<!-- /greptile_comment -->")" "$STUB_DIR" '.data.repository.pullRequest.userContentEdits.nodes = [{editor: {login: "greptile-apps"}}]' >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description score that appears only during the final check-run read -> not approved"
+# One that lands after the check-run read is caught by the editors read last.
+vro_case vro-body-edit-after-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '%s\n' '{"data":{"repository":{"pullRequest":{"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[{"editor":{"login":"greptile-apps"}}]}}}}}' >"$STUB_DIR/edits"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a final-reviewer description edit seen only by the last read -> not approved"
+vro_case vro-edits-truncated "$CFG_VRO" "$VRO_SUITES"
+printf '%s\n' '{"data":{"repository":{"pullRequest":{"userContentEdits":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}}' >"$STUB_DIR/edits"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description edit list too long to read whole -> not approved"
 vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
 late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
 run_tool "$WFR" 7 "${FAST[@]}"
