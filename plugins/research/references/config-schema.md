@@ -843,9 +843,9 @@ Pointers to the markdown rule files. See [Guidelines files](#guidelines-files).
   `max_lines`), and the PR's own additions + deletions, read again, are under it too. As for
   *verified*, no check run named `review.checkName` from a `review.bots` App may exist on the head in
   any state (a final review of the head is waited for and scored as usual), the head, decision and
-  threads are read again before approving, and last, no one but the reviewers may have carried the
-  `review.rereviewCommand` mention since the earlier of that round's start and the head commit's
-  committer date. The summary comment's `VR only:` line is never read, since anyone can write a
+  threads, base and size are read again before approving, and last, no one but the reviewers may
+  ever have carried the `review.rereviewCommand` mention on the PR: no score exists, so no request
+  has been answered, and an old request keeps the wait going whatever its date. The summary comment's `VR only:` line is never read, since anyone can write a
   comment. Any doubt, a Greptile score on the PR included, keeps the wait going or leaves the PR to
   the ordinary flow.
 - `release.*` *(optional; `null`/omitted = no versioned releases — the repo ships continuously)* —

@@ -1788,6 +1788,26 @@ if [ "$(cat "$STUB_DIR/.hookcount" 2>/dev/null)" = "3" ]; then
 else
   bad "vr-only: re-read 3 is the last PR read before a vr-only approval" "saw $(cat "$STUB_DIR/.hookcount" 2>/dev/null) reads"
 fi
+# What no_rereview_request's reads cannot see land after them, the last PR read holds (VR-ffec2b76 r4).
+vro_case vro-late-human-request "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:30:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a person's request that lands by the last PR read is never approved over"
+vro_case vro-late-review-request "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.reviews += [{author: {login: "alice"}, body: "@GreptileAI please review", state: "COMMENTED"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a person's request in a review that lands by the last PR read is never approved over"
+vro_case vro-late-growth "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.additions = 90 | .deletions = 20'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a diff that grows past the limit by the last PR read is never approved"
+# A request that lands during the final check-run read is seen: the request sources are read last.
+vro_case vro-request-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\n' "$STUB_DIR" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:30:00Z"}]' >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a request that appears only during the final check-run read -> not approved"
 vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
 late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
 run_tool "$WFR" 7 "${FAST[@]}"

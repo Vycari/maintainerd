@@ -1022,20 +1022,20 @@ verified_by_first_line() {
 #     enough here), and carries "vr_only": {"lines": N, ...} with N below the configured limit (and
 #     below the run's own max_lines when it states one);
 #   - the PR's own additions + deletions, read again, are below the limit too, on the same head;
-#   - no_rereview_request: nobody but the reviewers has EVER asked for a final round on this PR. No
-#     score exists anywhere on it, so no request has been answered yet, and an unanswered request is
-#     waited for, whatever its date (a cutoff would drop one made before a follow-up push, or hide
-#     one behind a future committer date);
-#   - last, the PR read again (same head, same review decision) and the head commit's check runs
-#     named review.checkName (head unmoved, same threads and decision, nothing truncated, no run by
-#     a review.bots App: a final review of the head, queued, running or done, means the final
-#     reviewer owns the head, and it is waited for), and neither read shows a score: one that landed
-#     after the poll's read, say on an ancestor whose check run is not on the head, means this is
-#     not VR-only.
+#   - the PR read again (same head, base and review decision, still under the limit, no person's
+#     request in its comments or reviews) and the head commit's check runs named review.checkName
+#     (head unmoved, same threads and decision, nothing truncated, no run by a review.bots App: a
+#     final review of the head, queued, running or done, means the final reviewer owns the head,
+#     and it is waited for), and neither read shows a score: one that landed after the poll's read,
+#     say on an ancestor whose check run is not on the head, means this is not VR-only;
+#   - last, no_rereview_request: nobody but the reviewers has EVER asked for a final round on this
+#     PR. No score exists anywhere on it, so no request has been answered yet, and an unanswered
+#     request is waited for, whatever its date (a cutoff would drop one made before a follow-up
+#     push, or hide one behind a future committer date).
 # The summary comment's "VR only:" text is never read: anyone can write a comment, only the App
 # writes its check run. Anything unreadable or doubtful is "not VR-only", and the poll waits as before.
 vr_only_by_first_line() {
-  local head="$1" lines maxl size now_pr mention gql
+  local head="$1" lines maxl size now_pr mention gql base
   COVERED_NOTE=""
   { [ "$FIRST_LINE" = "1" ] && [ "$FL_VRONLY_MAX" -gt 0 ]; } || return 1
   fl_read "$head" || return 1
@@ -1050,6 +1050,8 @@ vr_only_by_first_line() {
   [ -z "$maxl" ] || { is_uint "$maxl" && [ "$lines" -lt "$maxl" ]; } || return 1
   now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews,additions,deletions 2>/dev/null)" || return 1
   [ "$(printf '%s' "$now_pr" | jq -r '.headRefOid // ""')" = "$head" ] || return 1
+  base="$(printf '%s' "$now_pr" | jq -r '.baseRefOid // ""')"
+  [ -n "$base" ] || return 1
   size="$(printf '%s' "$now_pr" | jq -r '(.additions // empty) as $a | (.deletions // empty) as $d
     | select(($a | type) == "number" and ($d | type) == "number") | $a + $d' 2>/dev/null)" || return 1
   is_uint "$size" || return 1
@@ -1057,15 +1059,22 @@ vr_only_by_first_line() {
   mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z' | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^@/) { print $i; exit } }')"
   [ -n "$mention" ] || mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z')"
   [ -n "$mention" ] || return 1
-  # Any request by a person, at any time: no score exists, so none has been answered (cutoff 0).
-  no_rereview_request 0 "$mention" || return 1
-  # The last reads, right before approving, so whatever landed while the reads above ran is seen:
+  # The PR and check-run reads, after the size read, so whatever landed while the reads above ran is seen:
   # the PR (head and review decision unchanged), then the head's check runs (head unmoved, same
   # threads and decision, nothing truncated, no final-review run), and neither may show a score
   # (the poll found none, MECH_SCORES is empty). The score check reads both: the PR's body,
   # comments and reviews, and the description's last editor and check runs from the GraphQL read.
-  now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$now_pr" | jq -r '"\(.headRefOid) \(.reviewDecision // "")"' 2>/dev/null)" = "$head $MECH_DECISION" ] || return 1
+  # It also holds the base and size (a retarget that grew the diff past the limit) and a person's
+  # request in a comment or review that this read already shows.
+  now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews,additions,deletions 2>/dev/null)" || return 1
+  [ "$(printf '%s' "$now_pr" | jq -r '"\(.headRefOid) \(.baseRefOid) \(.reviewDecision // "")"' 2>/dev/null)" = "$head $base $MECH_DECISION" ] || return 1
+  printf '%s' "$now_pr" | jq -e --argjson max "$FL_VRONLY_MAX" '(.additions | type) == "number"
+    and (.deletions | type) == "number" and .additions + .deletions < $max' >/dev/null 2>&1 || return 1
+  printf '%s' "$now_pr" | jq -e --arg m "$mention" --argjson bots "$REVIEWER_LOGINS_JSON" '
+    [(.comments // [])[], (.reviews // [])[]]
+    | map(select((.author.login // "" | '"$NORM_LOGIN"') as $a | any($bots[]; . == $a) | not)
+          | select(.body // "" | ascii_downcase | contains($m)))
+    | length == 0' >/dev/null 2>&1 || return 1
   gql="$(fetch_gql "$FL_GATE_CHECK")" || return 1
   [ "$(unresolved_threads "$gql")" = "$MECH_THREADS" ] || return 1
   printf '%s' "$gql" | jq -s -e --arg d "$MECH_DECISION" --arg head "$head" --arg name "$FL_GATE_CHECK" \
@@ -1078,6 +1087,10 @@ vr_only_by_first_line() {
            and ([.[].nodes[]? | select((.app.slug // "") as $s | any($bots[]; . == $s))
                  | .checkRuns.nodes[]? | select(.name == $name)] | length == 0))' >/dev/null 2>&1 || return 1
   [ -z "$(scores_of "$now_pr" "$gql" "$head")" ] || return 1
+  # Read last, right before approving: any request by a person, at any time, in an issue comment, a
+  # review or an inline comment. No score exists, so none has been answered (cutoff 0). A request
+  # posted while the reads above ran is still seen here.
+  no_rereview_request 0 "$mention" || return 1
   COVERED_NOTE="  vr-only: no final review (${size} changed lines, under review.firstLine.vrOnlyMaxLines $FL_VRONLY_MAX); the first-line reviewer was the only reviewer on ${head:0:7}"
   return 0
 }
