@@ -889,9 +889,11 @@ REVIEWS_QUERY='query($owner:String!,$name:String!,$number:Int!,$endCursor:String
 # and inline review comments (a reply in a resolved thread included). Each item is dated from its
 # last edit (the latest of the times it carries); an item whose time cannot be read counts as recent.
 # Any failed or unreadable read is false. The lists go through pipes, never argv, since a busy PR's
-# comments outgrow an argument's size limit.
+# comments outgrow an argument's size limit. With a third argument "nobot", it is also false when any
+# of those items is by a review.bots login at all (a VR-only PR never has one: a final reviewer that
+# has spoken, a score included, is not VR-only).
 no_rereview_request() {
-  local cut="$1" m="$2" raw ic rv il
+  local cut="$1" m="$2" nobot="${3:-}" raw ic rv il
   raw="$(gh api "repos/$WAIT_REPO/issues/$WAIT_PR/comments" --paginate 2>/dev/null)" || return 1
   ic="$(printf '%s' "$raw" | jq -c 'if type == "array" then .[] else error("not a list") end
     | {dates: [.created_at, .updated_at], login: (.user.login // ""), body: (.body // "")}' 2>/dev/null)" || return 1
@@ -903,12 +905,14 @@ no_rereview_request() {
   il="$(printf '%s' "$raw" | jq -c 'if type == "array" then .[] else error("not a list") end
     | {dates: [.created_at, .updated_at], login: (.user.login // ""), body: (.body // "")}' 2>/dev/null)" || return 1
   printf '%s\n%s\n%s\n' "$ic" "$rv" "$il" | jq -s -e --arg m "$m" --argjson cut "$cut" \
-    --argjson bots "$REVIEWER_LOGINS_JSON" "$JQ_TS"'
-    map(select((.login | '"$NORM_LOGIN"') as $a | any($bots[]; . == $a) | not)
+    --argjson bots "$REVIEWER_LOGINS_JSON" --argjson gate "$BOTS_JSON" --arg nobot "$nobot" "$JQ_TS"'
+    (map(select((.login | '"$NORM_LOGIN"') as $a | any($bots[]; . == $a) | not)
         | select(.body | ascii_downcase | contains($m))
         | select([.dates[] | select(. != null) | ts] as $d
                  | ($d | length) == 0 or any($d[]; . == null) or ($d | max) >= $cut))
-    | length == 0' >/dev/null 2>&1
+     | length == 0)
+    and ($nobot == "" or (map(select((.login | '"$NORM_LOGIN"') as $a
+                                     | any($gate[] | '"$NORM_LOGIN"'; . == $a))) | length == 0))' >/dev/null 2>&1
 }
 
 # verified_by_first_line <scores> <head> — a verified hand-off (first-line mode only; foreman's
@@ -1031,7 +1035,8 @@ verified_by_first_line() {
 #   - last, no_rereview_request: nobody but the reviewers has EVER asked for a final round on this
 #     PR. No score exists anywhere on it, so no request has been answered yet, and an unanswered
 #     request is waited for, whatever its date (a cutoff would drop one made before a follow-up
-#     push, or hide one behind a future committer date).
+#     push, or hide one behind a future committer date), and nothing in those comments and reviews
+#     is by a review.bots login (a score that landed after the reads above included).
 # The summary comment's "VR only:" text is never read: anyone can write a comment, only the App
 # writes its check run. Anything unreadable or doubtful is "not VR-only", and the poll waits as before.
 vr_only_by_first_line() {
@@ -1090,7 +1095,9 @@ vr_only_by_first_line() {
   # Read last, right before approving: any request by a person, at any time, in an issue comment, a
   # review or an inline comment. No score exists, so none has been answered (cutoff 0). A request
   # posted while the reads above ran is still seen here.
-  no_rereview_request 0 "$mention" || return 1
+  # The same read holds every item by the final reviewer's bots: a VR-only PR has none, so one that
+  # landed after the score check above (a score included) is never approved over.
+  no_rereview_request 0 "$mention" nobot || return 1
   COVERED_NOTE="  vr-only: no final review (${size} changed lines, under review.firstLine.vrOnlyMaxLines $FL_VRONLY_MAX); the first-line reviewer was the only reviewer on ${head:0:7}"
   return 0
 }

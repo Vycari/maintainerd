@@ -1808,6 +1808,13 @@ printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.ne
 chmod +x "$STUB_DIR/gatehook"
 run_tool "$WFR" 7 "${FAST[@]}"
 expect_not_approved "vr-only: a request that appears only during the final check-run read -> not approved"
+# A bot score that lands after the final PR read is seen by the last read of the comment sources.
+vro_case vro-score-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\n' "$STUB_DIR" \
+  ".comments += [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]" >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a bot score that appears only during the final check-run read -> not approved"
 vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
 late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
 run_tool "$WFR" 7 "${FAST[@]}"
