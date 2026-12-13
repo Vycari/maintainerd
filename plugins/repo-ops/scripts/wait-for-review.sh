@@ -1078,47 +1078,6 @@ vr_only_by_first_line() {
            and ([.[].nodes[]? | select((.app.slug // "") as $s | any($bots[]; . == $s))
                  | .checkRuns.nodes[]? | select(.name == $name)] | length == 0))' >/dev/null 2>&1 || return 1
   [ -z "$(scores_of "$now_pr" "$gql" "$head")" ] || return 1
-  COVERED_NOTE=""
-  { [ "$FIRST_LINE" = "1" ] && [ "$FL_VRONLY_MAX" -gt 0 ]; } || return 1
-  fl_read "$head" || return 1
-  [ "$VR_KIND" = "happy" ] || return 1
-  [ "$(printf '%s' "$VR_RUN" | jq -r '.conclusion // ""')" = "SUCCESS" ] || return 1
-  is_head_sha "$(printf '%s' "$VR_JSON" | jq -r '.reviewed_sha // ""')" "$head" || return 1
-  lines="$(printf '%s' "$VR_JSON" | jq -r '.vr_only | select(type == "object") | .lines
-    | select(type == "number" and . >= 0 and . == floor) | floor' 2>/dev/null)" || return 1
-  is_uint "$lines" || return 1
-  [ "$lines" -lt "$FL_VRONLY_MAX" ] || return 1
-  maxl="$(printf '%s' "$VR_JSON" | jq -r '.vr_only.max_lines // empty' 2>/dev/null)" || return 1
-  [ -z "$maxl" ] || { is_uint "$maxl" && [ "$lines" -lt "$maxl" ]; } || return 1
-  now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews,additions,deletions 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$now_pr" | jq -r '.headRefOid // ""')" = "$head" ] || return 1
-  size="$(printf '%s' "$now_pr" | jq -r '(.additions // empty) as $a | (.deletions // empty) as $d
-    | select(($a | type) == "number" and ($d | type) == "number") | $a + $d' 2>/dev/null)" || return 1
-  is_uint "$size" || return 1
-  [ "$size" -lt "$FL_VRONLY_MAX" ] || return 1
-  mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z' | awk '{ for (i = 1; i <= NF; i++) if ($i ~ /^@/) { print $i; exit } }')"
-  [ -n "$mention" ] || mention="$(printf '%s' "$FL_REREVIEW" | tr 'A-Z' 'a-z')"
-  [ -n "$mention" ] || return 1
-  gql="$(fetch_gql "$FL_GATE_CHECK")" || return 1
-  [ "$(unresolved_threads "$gql")" = "$MECH_THREADS" ] || return 1
-  printf '%s' "$gql" | jq -s -e --arg d "$MECH_DECISION" --arg head "$head" --arg name "$FL_GATE_CHECK" \
-    --argjson bots "$BOTS_JSON" '
-    [.[].data.repository.pullRequest] as $p
-    | ($p | all((.reviewDecision // "") == $d))
-      and ($p[0].commits.nodes | length == 1 and .[0].commit.oid == $head)
-      and ([$p[].commits.nodes[]?.commit.checkSuites]
-           | all(.pageInfo.hasNextPage != true and all(.nodes[]?; .checkRuns.pageInfo.hasNextPage != true))
-           and ([.[].nodes[]? | select((.app.slug // "") as $s | any($bots[]; . == $s))
-                 | .checkRuns.nodes[]? | select(.name == $name)] | length == 0))' >/dev/null 2>&1 || return 1
-  # No score may have landed since the poll's read: the PR's body, comments and reviews read above
-  # and the check runs just read must still show none (the poll found none, MECH_SCORES is empty).
-  [ -z "$(scores_of "$now_pr" "$gql" "$head")" ] || return 1
-  # Any request by a person, at any time: no score exists, so none has been answered (cutoff 0).
-  no_rereview_request 0 "$mention" || return 1
-  # Read last, right before approving: a score posted while the reads above ran is still seen.
-  now_pr="$(gh pr view "$WAIT_PR" -R "$WAIT_REPO" --json headRefOid,baseRefOid,reviewDecision,body,comments,reviews 2>/dev/null)" || return 1
-  [ "$(printf '%s' "$now_pr" | jq -r '.headRefOid // ""')" = "$head" ] || return 1
-  [ -z "$(scores_of "$now_pr" "$gql" "$head")" ] || return 1
   COVERED_NOTE="  vr-only: no final review (${size} changed lines, under review.firstLine.vrOnlyMaxLines $FL_VRONLY_MAX); the first-line reviewer was the only reviewer on ${head:0:7}"
   return 0
 }

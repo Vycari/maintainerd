@@ -1778,6 +1778,16 @@ late_on_read() {
     "${3:-.}" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" >"$STUB_DIR/prviewhook"
   chmod +x "$STUB_DIR/prviewhook"
 }
+# The late cases above and below land on PR re-read 3: that must be the last read before approving.
+vro_case vro-read-count "$CFG_VRO" "$VRO_SUITES"
+late_on_read 99 '.'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: approved with the hook idle" approved 0
+if [ "$(cat "$STUB_DIR/.hookcount" 2>/dev/null)" = "3" ]; then
+  ok "vr-only: re-read 3 is the last PR read before a vr-only approval"
+else
+  bad "vr-only: re-read 3 is the last PR read before a vr-only approval" "saw $(cat "$STUB_DIR/.hookcount" 2>/dev/null) reads"
+fi
 vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
 late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
 run_tool "$WFR" 7 "${FAST[@]}"
