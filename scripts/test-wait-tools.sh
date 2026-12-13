@@ -1770,6 +1770,25 @@ for n in 2 3; do
   expect_not_approved "vr-only: a score that lands by PR re-read $n is never approved over"
 done
 
+# late_on_read <n> <prview jq> [threads jq] — the n-th PR re-read finds the PR changed by <prview jq>
+# (and the GraphQL fixture by [threads jq]) since the poll's read.
+late_on_read() {
+  printf '#!/usr/bin/env bash\nc="$(cat "%s/.hookcount" 2>/dev/null || echo 0)"; c=$((c + 1)); echo "$c" >"%s/.hookcount"\n[ "$c" -ne %s ] || { jq -c %q "%s/prview" >"%s/prview.new" && mv "%s/prview.new" "%s/prview" && jq -c %q "%s/threads" >"%s/threads.new" && mv "%s/threads.new" "%s/threads"; }\n' \
+    "$STUB_DIR" "$STUB_DIR" "$1" "$2" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" \
+    "${3:-.}" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" >"$STUB_DIR/prviewhook"
+  chmod +x "$STUB_DIR/prviewhook"
+}
+vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a changes-requested that lands by the last PR read is never approved over"
+vro_case vro-late-body-score "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 ".body = $(jq -Rs . <<<"intro<!-- greptile_comment -->
+$(greptile_text 3/5 bbbbbbb)
+<!-- /greptile_comment -->")" '.data.repository.pullRequest.userContentEdits.nodes = [{editor: {login: "greptile-apps"}}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description score that lands by the last PR read is never approved over"
+
 # Anything open or changing holds it.
 vro_case vro-open-thread "$CFG_VRO" "$VRO_SUITES"
 write_threads "" "$THREAD_OPEN"
