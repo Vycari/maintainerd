@@ -123,7 +123,21 @@ fi
 # only the jacoco shape (forced, or by auto-detection) reads it; every JSON shape refuses it.
 is_xml=0
 if [ "$(LC_ALL=C tr -d ' \t\r\n' < "$input" | head -c 1)" = "<" ]; then is_xml=1; fi
-if [ "$tool" = "jacoco" ] || { [ "$tool" = "auto" ] && [ "$is_xml" = 1 ]; }; then
+
+# The input is this script's own earlier output (the output path, already normalized): the
+# re-run no-op, whatever --tool says. With an explicit --tool the step otherwise fails on a
+# retry, because the raw report it named was rewritten in place. Only the output path
+# qualifies, so a normalized file named as some other input still fails the forced shape.
+own=0
+if [ "$is_xml" = 0 ] && [ -f "$output" ] && [ "$input" -ef "$output" ] && jq -e \
+    'type == "object" and .metric == "lines" and (.percent | type == "number")' \
+    "$input" >/dev/null 2>&1; then
+  own=1
+fi
+
+if [ "$own" = 1 ]; then
+  :
+elif [ "$tool" = "jacoco" ] || { [ "$tool" = "auto" ] && [ "$is_xml" = 1 ]; }; then
   [ "$is_xml" = 1 ] || {
     echo "coverage-adapt: $input is not XML, and the jacoco shape reads a JaCoCo XML report." >&2; exit 1; }
 else
@@ -268,6 +282,9 @@ jacoco_percent() {
     }'
 }
 
+if [ "$own" = 1 ]; then
+  try_shape normalized '.percent' || true
+else
 case "$tool" in
   jacoco)
     counts="$(jacoco_percent 2>/dev/null || true)"
@@ -294,6 +311,7 @@ case "$tool" in
     fi
     ;;
 esac
+fi
 
 if [ -z "$percent" ]; then
   echo "coverage-adapt: $input has no line-coverage percentage in the ${tool} shape." >&2
