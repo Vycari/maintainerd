@@ -286,6 +286,47 @@ expect_status "jacoco: lines measured but none covered is 0%, not a failure" 0 "
 expect_match "jacoco: 0% covered" '{"metric":"lines","percent":0}' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
 rm -rf "$d"
 
+# ── an explicit --tool re-run on its own output (maintainerd#165) ─────────────
+d="$(scratch)"
+echo '{"totals": {"percent_covered": 77.25}}' > "$d/coverage-summary.json"
+run "$d" "$ADAPT" --tool pytest-cov --input coverage-summary.json
+expect_status "pytest-cov: rewrites in place" 0 "$status" "$output"
+run "$d" "$ADAPT" --tool pytest-cov --input coverage-summary.json
+expect_status "pytest-cov: re-running on its own output is a no-op" 0 "$status" "$output"
+expect_match "pytest-cov: the no-op preserves the percentage" '"percent":77.25' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+d="$(scratch)"
+echo '{"total": {"lines": {"pct": 64.5}}}' > "$d/coverage-summary.json"
+run "$d" "$ADAPT" --tool istanbul --input coverage-summary.json
+run "$d" "$ADAPT" --tool istanbul --input coverage-summary.json
+expect_status "istanbul: re-running on its own output is a no-op" 0 "$status" "$output"
+expect_match "istanbul: the no-op preserves the percentage" '"percent":64.5' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+d="$(scratch)"
+echo '{"data": [{"totals": {"lines": {"percent": 58.5, "count": 10}}}]}' > "$d/coverage-summary.json"
+run "$d" "$ADAPT" --tool llvm-cov --input coverage-summary.json
+run "$d" "$ADAPT" --tool llvm-cov --input coverage-summary.json
+expect_status "llvm-cov: re-running on its own output is a no-op" 0 "$status" "$output"
+expect_match "llvm-cov: the no-op preserves the percentage" '"percent":58.5' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+d="$(scratch)"
+printf '<report name="x"><counter type="LINE" missed="1" covered="3"/></report>\n' > "$d/coverage-summary.json"
+run "$d" "$ADAPT" --tool jacoco --input coverage-summary.json
+expect_status "jacoco in place: rewrites" 0 "$status" "$output"
+run "$d" "$ADAPT" --tool jacoco --input coverage-summary.json
+expect_status "jacoco: re-running on its own output is a no-op" 0 "$status" "$output"
+expect_match "jacoco: the no-op preserves the percentage" '"percent":75' "$(jq -c . "$d/coverage-summary.json" 2>/dev/null)"
+rm -rf "$d"
+
+d="$(scratch)"
+echo '{"metric": "lines", "percent": 90}' > "$d/other.json"
+run "$d" "$ADAPT" --tool pytest-cov --input other.json
+expect_status "forced shape: a normalized file that is not the output still fails" 1 "$status" "$output"
+rm -rf "$d"
+
 # ── auto-detection, both shapes and its own output ───────────────────────────
 d="$(scratch)"
 echo '{"totals": {"percent_covered": 77.25}}' > "$d/coverage-summary.json"

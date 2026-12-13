@@ -939,8 +939,9 @@ a second copy of the argument handling and the fail-closed rules is a second pla
 drift. JaCoCo is the one XML input: it is read with `awk` (the counter that is a direct child of
 `<report>`, since packages, classes and methods carry their own), so no XML tool is needed. A
 multi-module build must hand it **one** aggregated report (Kover's merged report, or a JaCoCo
-aggregation task); a report with no, or more than one, top-level `LINE` counter fails. `--tool` selects the format explicitly; the default detects it from the file's shape and
-also recognizes its **own** output, so re-running the step is a no-op rather than an error.
+aggregation task); a report with no, or more than one, top-level `LINE` counter fails. `--tool` selects the format explicitly; the default detects it from the file's shape. Either way
+the adapter recognizes its **own** output at the output path, so re-running the step (with or
+without `--tool`) is a no-op rather than an error.
 
 It fails, and writes nothing, on anything it cannot read with certainty — a missing file, malformed
 JSON, an unrecognized shape, a percentage outside 0–100, or istanbul's literal `"Unknown"` (what it
