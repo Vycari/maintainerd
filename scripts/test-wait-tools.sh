@@ -95,6 +95,16 @@ case "$1 $2" in
   "api graphql")
     # The verified read's reviews query: the "reviewsgql" fixture, else the PR fixture's reviews as
     # they stand now (with their edit times).
+    # The description's editors (vr-only's last read): the "edits" fixture, else the threads
+    # fixture's last editor as it stands now.
+    case "$*" in *"userContentEdits(first:100"*)
+      if ls "$STUB_DIR"/edits* >/dev/null 2>&1; then serve edits; exit $?; fi
+      f="$STUB_DIR/threads"; [ -f "$f" ] || f="$(ls "$STUB_DIR"/threads.[0-9]* 2>/dev/null | sort | tail -n 1)"
+      jq -s -c '{data: {repository: {pullRequest: {userContentEdits: {pageInfo: {hasNextPage: false},
+        nodes: ([.[].data.repository.pullRequest.userContentEdits.nodes[]?] | .[:1])}}}}}' "$f"
+      exit 0
+      ;;
+    esac
     case "$*" in *"reviews(first:100"*)
       if ls "$STUB_DIR"/reviewsgql* >/dev/null 2>&1; then serve reviewsgql; exit $?; fi
       jq -c '{data: {repository: {pullRequest: {reviews: {pageInfo: {hasNextPage: false, endCursor: null},
@@ -1654,6 +1664,214 @@ ver_case ver-default-mode "$CFG_FL" 3/5 bbbbbbb ahead "$VER_SUITES" '[]'
 write_config '{"review":{"approvalThreshold":"5/5","bots":["greptile-apps[bot]"]}}'
 run_tool "$WFR" 7 "${FAST[@]}"
 expect "verified, inert: without review.mode first-line the same data keeps waiting" timeout 2
+
+# VR only (foreman docs/design/vr-only-small-prs.md §3-§4): a small PR whose only reviewer is VR. No
+# Greptile score exists or ever will; VR's check run on the head carries "vr_only", and the script
+# stops waiting for a final round.
+CFG_VRO='{"review":{"mode":"first-line","approvalThreshold":"5/5","bots":["greptile-apps[bot]"],"firstLine":{"vrOnlyMaxLines":100}}}'
+# vro_json <reviewed_sha> <vr_only-json> — VR's verdict with the vr_only block (null leaves it out).
+vro_json() {
+  jq -n -c --arg sha "$1" --argjson vo "$2" '{score: 5, max: 5, reviewed_sha: $sha, round: 1,
+    mode: "first-line", open: {p0: 0, p1: 0, p2: 0}, findings: [], disputed: [], escalated: [],
+    happy: true, greptile_requested: null}
+    + (if $vo == null then {} else {vr_only: $vo} end)'
+}
+VRO_BLOCK='{"lines": 40, "max_lines": 100, "stage_set": "neon", "round": 1}'
+# vro_case <case> <config> <suites-json> [extra prview jq] — no score anywhere, a 40-line PR.
+vro_case() {
+  new_case "$1"
+  write_config "$2"
+  write_prview "" ".additions = 30 | .deletions = 10${4:+ | $4}"
+  write_threads "" '[]'
+  write_suites "$3"
+}
+VRO_SUITES="[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+
+vro_case vro-ok "$CFG_VRO" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a happy successful VR run with vr_only on a small PR, no score -> approved" approved 0
+expect_contains "vr-only: the output names vr-only" "vr-only: no final review (40 changed lines"
+
+vro_case vro-off "$(printf '%s' "$CFG_VRO" | jq -c 'del(.review.firstLine)')" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: vrOnlyMaxLines unset -> keeps waiting" timeout 2
+for bad in 0 -5 '"x"' 1.5; do
+  vro_case "vro-badmax" "$(printf '%s' "$CFG_VRO" | jq -c --argjson m "$bad" '.review.firstLine.vrOnlyMaxLines = $m')" "$VRO_SUITES"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: vrOnlyMaxLines $bad is off -> keeps waiting" timeout 2
+done
+vro_case vro-not-first-line "$(printf '%s' "$CFG_VRO" | jq -c 'del(.review.mode)')" "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only, inert: without review.mode first-line -> keeps waiting" timeout 2
+
+# The run is VR's word; a comment is not.
+vro_case vro-comment-only "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" null)")]")]" \
+  ".comments += [{author: {login: \"vycari-review\"}, body: \"VR only: no Greptile round needed.\", createdAt: \"2026-10-16T00:02:00Z\"}]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a VR only: comment without vr_only in the run -> keeps waiting" timeout 2
+vro_case vro-nonsuccess "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run NEUTRAL "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: the run did not conclude success -> keeps waiting" timeout 2
+vro_case vro-other-app "$CFG_VRO" "[$(cr_suite someone-else "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a same-named run from another App is not VR's -> keeps waiting" timeout 2
+vro_case vro-other-head "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$OLD_SHA" "$VRO_BLOCK")")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a run that names another commit -> keeps waiting" timeout 2
+vro_case vro-unchanged "$CFG_VRO" "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$OLD_SHA" "$VRO_BLOCK")" "unchanged since ${OLD_SHA:0:7}")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: an 'unchanged since' re-post is not enough -> keeps waiting" timeout 2
+
+# Size: the run's lines, the PR's own size, and the run's own max_lines each hold it back.
+for lines in 100 250; do
+  vro_case "vro-run-lines-$lines" "$CFG_VRO" \
+    "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "{\"lines\": $lines, \"max_lines\": 300, \"stage_set\": \"neon\", \"round\": 1}")")]")]"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: the run's lines $lines are not under the limit 100 -> keeps waiting" timeout 2
+done
+vro_case vro-pr-grew "$CFG_VRO" "$VRO_SUITES" '.additions = 90 | .deletions = 10'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: the PR itself is 100 lines now (strictly under) -> keeps waiting" timeout 2
+vro_case vro-pr-size-unreadable "$CFG_VRO" "$VRO_SUITES" 'del(.additions)'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: an unreadable PR size -> keeps waiting" timeout 2
+vro_case vro-run-max-lower "$CFG_VRO" \
+  "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" '{"lines": 40, "max_lines": 40, "stage_set": "neon", "round": 1}')")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: lines not under the run's own max_lines -> keeps waiting" timeout 2
+
+# Greptile reviewed (or was asked): the final reviewer owns the head.
+for st in QUEUED IN_PROGRESS COMPLETED; do
+  vro_case "vro-greptile-$st" "$CFG_VRO" \
+    "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK")")]"), $(cr_suite greptile-apps "[$(gr_run "$st")]")]"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect "vr-only: a $st Greptile Review run on the head -> keeps waiting" timeout 2
+done
+vro_case vro-greptile-score "$CFG_VRO" "$VRO_SUITES" ".comments = [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a Greptile score exists -> the normal flow, never vr-only"
+vro_case vro-human-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:05:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a person's @greptileai since VR's round started -> keeps waiting" timeout 2
+# No score exists, so no request has been answered: one from before the round, before the head
+# commit, or before a follow-up push is still waited for (VR-86aefaee).
+vro_case vro-old-human-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-01-01T00:00:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a person's @greptileai from long before the head commit -> keeps waiting" timeout 2
+COMMIT_DATE=2030-01-01T00:00:00Z vro_case vro-future-commit-request "$CFG_VRO" "$VRO_SUITES" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:05:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a future committer date does not hide a person's request -> keeps waiting" timeout 2
+
+# late_score_on_read <n> — the n-th PR re-read finds a bot's below-bar score that landed after the
+# poll's read (on an older commit, so no check run on the head shows it) (VR-ffec2b76).
+late_score_on_read() {
+  printf '#!/usr/bin/env bash\nc="$(cat "%s/.hookcount" 2>/dev/null || echo 0)"; c=$((c + 1)); echo "$c" >"%s/.hookcount"\n[ "$c" -ne %s ] || { jq -c %q "%s/prview" >"%s/prview.new" && mv "%s/prview.new" "%s/prview"; }\n' \
+    "$STUB_DIR" "$STUB_DIR" "$1" ".comments += [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]" \
+    "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" >"$STUB_DIR/prviewhook"
+  chmod +x "$STUB_DIR/prviewhook"
+}
+for n in 2 3; do
+  vro_case "vro-late-score-$n" "$CFG_VRO" "$VRO_SUITES"
+  late_score_on_read "$n"
+  run_tool "$WFR" 7 "${FAST[@]}"
+  expect_not_approved "vr-only: a score that lands by PR re-read $n is never approved over"
+done
+
+# late_on_read <n> <prview jq> [threads jq] — the n-th PR re-read finds the PR changed by <prview jq>
+# (and the GraphQL fixture by [threads jq]) since the poll's read.
+late_on_read() {
+  printf '#!/usr/bin/env bash\nc="$(cat "%s/.hookcount" 2>/dev/null || echo 0)"; c=$((c + 1)); echo "$c" >"%s/.hookcount"\n[ "$c" -ne %s ] || { jq -c %q "%s/prview" >"%s/prview.new" && mv "%s/prview.new" "%s/prview" && jq -c %q "%s/threads" >"%s/threads.new" && mv "%s/threads.new" "%s/threads"; }\n' \
+    "$STUB_DIR" "$STUB_DIR" "$1" "$2" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" \
+    "${3:-.}" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" "$STUB_DIR" >"$STUB_DIR/prviewhook"
+  chmod +x "$STUB_DIR/prviewhook"
+}
+# The late cases above and below land on PR re-read 3: that must be the last read before approving.
+vro_case vro-read-count "$CFG_VRO" "$VRO_SUITES"
+late_on_read 99 '.'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: approved with the hook idle" approved 0
+if [ "$(cat "$STUB_DIR/.hookcount" 2>/dev/null)" = "3" ]; then
+  ok "vr-only: re-read 3 is the last PR read before a vr-only approval"
+else
+  bad "vr-only: re-read 3 is the last PR read before a vr-only approval" "saw $(cat "$STUB_DIR/.hookcount" 2>/dev/null) reads"
+fi
+# What no_rereview_request's reads cannot see land after them, the last PR read holds (VR-ffec2b76 r4).
+vro_case vro-late-human-request "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:30:00Z"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a person's request that lands by the last PR read is never approved over"
+vro_case vro-late-review-request "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.reviews += [{author: {login: "alice"}, body: "@GreptileAI please review", state: "COMMENTED"}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a person's request in a review that lands by the last PR read is never approved over"
+vro_case vro-late-growth "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.additions = 90 | .deletions = 20'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a diff that grows past the limit by the last PR read is never approved"
+# A request that lands during the final check-run read is seen: the request sources are read last.
+vro_case vro-request-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\n' "$STUB_DIR" \
+  '.comments += [{author: {login: "alice"}, body: "@greptileai review", createdAt: "2026-10-16T00:30:00Z"}]' >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a request that appears only during the final check-run read -> not approved"
+# A bot score that lands after the final PR read is seen by the last read of the comment sources.
+vro_case vro-score-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\n' "$STUB_DIR" \
+  ".comments += [$(bot_comment "$(greptile_text 3/5 bbbbbbb)")]" >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a bot score that appears only during the final check-run read -> not approved"
+# A description score that lands between the last PR read and the check-run read: the GraphQL read
+# names the bot as the description's editor, and the editors are read again last (VR-ffec2b76 r6).
+vro_case vro-body-score-during-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '#!/usr/bin/env bash\nf="%s/prview"\njq -c %q "$f" >"$f.new" && mv "$f.new" "$f"\nt="%s/threads"\njq -c %q "$t" >"$t.new" && mv "$t.new" "$t"\n' \
+  "$STUB_DIR" ".body = $(jq -Rs . <<<"intro<!-- greptile_comment -->
+$(greptile_text 3/5 bbbbbbb)
+<!-- /greptile_comment -->")" "$STUB_DIR" '.data.repository.pullRequest.userContentEdits.nodes = [{editor: {login: "greptile-apps"}}]' >"$STUB_DIR/gatehook"
+chmod +x "$STUB_DIR/gatehook"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description score that appears only during the final check-run read -> not approved"
+# One that lands after the check-run read is caught by the editors read last.
+vro_case vro-body-edit-after-gate-read "$CFG_VRO" "$VRO_SUITES"
+printf '%s\n' '{"data":{"repository":{"pullRequest":{"userContentEdits":{"pageInfo":{"hasNextPage":false},"nodes":[{"editor":{"login":"greptile-apps"}}]}}}}}' >"$STUB_DIR/edits"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a final-reviewer description edit seen only by the last read -> not approved"
+vro_case vro-edits-truncated "$CFG_VRO" "$VRO_SUITES"
+printf '%s\n' '{"data":{"repository":{"pullRequest":{"userContentEdits":{"pageInfo":{"hasNextPage":true},"nodes":[]}}}}}' >"$STUB_DIR/edits"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description edit list too long to read whole -> not approved"
+vro_case vro-late-changes-requested "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 '.reviewDecision = "CHANGES_REQUESTED"'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a changes-requested that lands by the last PR read is never approved over"
+vro_case vro-late-body-score "$CFG_VRO" "$VRO_SUITES"
+late_on_read 3 ".body = $(jq -Rs . <<<"intro<!-- greptile_comment -->
+$(greptile_text 3/5 bbbbbbb)
+<!-- /greptile_comment -->")" '.data.repository.pullRequest.userContentEdits.nodes = [{editor: {login: "greptile-apps"}}]'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a description score that lands by the last PR read is never approved over"
+
+# Anything open or changing holds it.
+vro_case vro-open-thread "$CFG_VRO" "$VRO_SUITES"
+write_threads "" "$THREAD_OPEN"
+write_suites "$VRO_SUITES"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: an open thread is never approved over"
+vro_case vro-changes-requested "$CFG_VRO" "$VRO_SUITES" '.reviewDecision = "CHANGES_REQUESTED"'
+run_tool "$WFR" 7 "${FAST[@]}"
+expect_not_approved "vr-only: a human's changes-requested still blocks"
+vro_case vro-late-head "$CFG_VRO" "$VRO_SUITES"
+printf 'cccccccc33333333333333333333333333333333' >"$STUB_DIR/prhead"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: a head that moved by the re-read -> keeps waiting" timeout 2
+vro_case vro-not-happy "$CFG_VRO" \
+  "[$(cr_suite vycari-review "[$(ver_run SUCCESS "$(vro_json "$HEAD_SHA" "$VRO_BLOCK" | jq -c '.happy = false')")]")]"
+run_tool "$WFR" 7 "${FAST[@]}"
+expect "vr-only: VR not happy -> keeps waiting" timeout 2
 
 new_case fl-final-on-head
 write_config "$CFG_FL"

@@ -143,7 +143,8 @@ empty, still walk the other two, and say in the round report that the hint didn'
 that has gone stale should be visible, not quietly authoritative.
 
 **No score anywhere, with a threshold configured → stop** (unless the PR takes the skip-label
-exception below). Don't push another round, don't report approved, don't report the threshold as
+exception below, or, in first-line mode, `wait-for-review.sh` reported `approved` with a `vr-only:`
+line: VR was the only reviewer and no score will ever exist; see [Stage 2](#stage-2-the-final-reviewer)). Don't push another round, don't report approved, don't report the threshold as
 met-by-default:
 
 ```text
@@ -230,7 +231,8 @@ the last push already fixed.
 
 (In [first-line mode](#first-line-mode-reviewmode-first-line) you never post a re-review request: a
 stale score waits for the first-line reviewer or foreman to request it, and a score on an ancestor
-may count as *covered* or *verified*. Read that section instead of this one.)
+may count as *covered* or *verified*, and a small PR may have been reviewed by the first-line
+reviewer alone (*VR only*). Read that section instead of this one.)
 
 Treat STALE as **not met**, and do not push edits to move the number — there is nothing to act on
 until the bot has seen the current head. Wait one poll cycle (Phase 6 cadence). If the sha still
@@ -538,6 +540,17 @@ the response loop is the one in Phases 1-6, with these differences:
   review of the head that is queued or running, or a person's re-review mention (an issue comment,
   review body or inline review comment, dated from its last edit, since the final reviewer took up
   the commit it scored), keeps it waiting.
+- **VR only.** Treat `approved` with a `vr-only:` line as the review being complete, with no score
+  to read: the PR is under `review.firstLine.vrOnlyMaxLines` changed lines and the first-line
+  reviewer was its only reviewer, so no final-review round is coming (foreman's
+  `docs/design/vr-only-small-prs.md` §3-§4). Post no re-review request, wait for nothing, and say
+  "vr-only: reviewed by the first-line reviewer alone" in the round summary. Only the script's
+  `vr-only:` line counts. It reads the reviewer's check run (`vr_only` on the head, concluded
+  `success`), never the `VR only:` hand-off line of a summary comment, which anyone can write; that
+  comment without the script's line is a review still to come, waited on as before (an audited PR
+  says "VR only, audit sample" and is handed to the final reviewer in the usual way). A final review
+  of the head in any state, or a person's re-review mention, keeps the ordinary flow: once the final
+  reviewer has reviewed the PR, its score decides.
 
 ### Exit
 
@@ -1025,7 +1038,9 @@ and running the wrong one is the bug this section exists to prevent.
   is not a met one.
 - The score **meets the threshold** — denominators match, numerator `>= n`.
 - (First-line mode: `wait-for-review.sh` reporting `approved` with a `covered:` or `verified:` line
-  stands in for the two conditions above; see [Stage 2](#stage-2-the-final-reviewer).)
+  stands in for the two conditions above, and one with a `vr-only:` line stands in for all three:
+  no score exists on a VR-only PR, so "no score found" is not a halt there; see
+  [Stage 2](#stage-2-the-final-reviewer).)
 - No unresolved review threads, no new comments since the last push, checks green — as above.
 - No human has `CHANGES_REQUESTED` outstanding. A human block outranks any score.
 
@@ -1102,7 +1117,9 @@ maintainer's.
   that didn't run, an integration that lost the repo, and a PR that genuinely passed all look
   identical from inside this loop, and only one of them is safe to assume. The exception is a
   non-draft PR carrying `config.review.skipLabel`: the repo said no bot runs there, so it takes the
-  skip-labelled exit (check runs and commit statuses green) instead.
+  skip-labelled exit (check runs and commit statuses green) instead. In first-line mode, so does a PR
+  that `wait-for-review.sh` reported `approved` with a `vr-only:` line: that is the script's verdict,
+  never your own reading of a missing score.
 - **A reviewer requests scope creep**: reply acknowledging, file a follow-up issue, link it from the
   reply. Don't expand the PR. (If `create-issue` is installed, use it to file the follow-up.) Under
   `createPr.requireIssueForDeferredWork` this stops being a convention and becomes a gate on the
