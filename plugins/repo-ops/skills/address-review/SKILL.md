@@ -391,7 +391,7 @@ Wait with the stage flag (it exits on the first verdict):
 | Verdict | Meaning | What you do |
 | --- | --- | --- |
 | `vr-happy` | happy with the head | Stage 1 is done; go to stage 2. |
-| `vr-findings:<n>` | a round for the head is in, `<n>` open | Triage as in Phase 2, fix the P0/P1s and the P2s you choose to (see [Keep the PR to its brief](#keep-the-pr-to-its-brief)), defer the rest, then push and wait again. |
+| `vr-findings:<n>` | a round for the head is in, `<n>` open | Triage as in Phase 2, fix the P0/P1s and cheap in-scope P2s (see [Keep the PR to its brief](#keep-the-pr-to-its-brief)), defer the rest, then push and wait again. |
 | `vr-handoff` | round cap (`firstLine.maxRounds`, default 3) reached; the head was handed to the final reviewer with the open findings listed | Stop chasing them in stage 1. Go to stage 2; the findings are part of what the final reviewer will see. |
 | `vr-unavailable` | the reviewer could not review and asked the final reviewer itself | Go to stage 2. |
 | `no-review-scheduled` | nothing will review this head: the PR is a draft or carries `review.skipLabel` | Non-draft with the skip label: neither reviewer runs, but a score may already exist (a bot that raced the label). Run the default stage once (`wait-for-review.sh <PR>`, no `--stage`): `approved` or `findings:<n>` means a score on the head is judged as usual; `no-review-scheduled` means there is none, so take the [skip-labelled exit](#loop-exit-conditions) (checks gate). A draft is not done: report that it is a draft and stop. |
@@ -667,14 +667,22 @@ issue.
 
 - **P0 and P1 findings block.** Fix them, or dispute them with a reason from the code or the brief.
   A severity's meaning comes from the reviewer; this section never lowers it.
-- **P2s are yours to fix or defer, every round.** Fix one when it is a defect in code this PR adds,
-  the fix is small and stays inside the brief. Defer it when it is an edge case of an adjacent path,
-  a pre-existing behaviour the PR only exposes, a hardening the brief did not ask for, or a fix that
-  would add new state, a new lock or a new mode. When in doubt, defer: a deferred P2 costs one line
-  in an issue, a fixed one costs a review round.
-- **From round 2 on, only P0 and P1 are fixed in this PR.** A P2 raised on round 2 or later —
-  including one about your own fix commits — is a follow-up by default. Fix it here only when the
-  fix is a one-line correction to a line this round already changed. (Round 1 is the first review
+- **Fix cheap, in-scope P2s in this PR; defer only genuinely out-of-brief items.** Fix a P2 in-PR
+  when it is any of:
+  1. a repo rule break (including deterministic/linter or guideline rules);
+  2. a concrete missing or broken test for code this PR changed;
+  3. doc or config drift introduced by this PR; or
+  4. a localized (`<=25` lines) bug or hardening fix in code this PR adds that introduces no new
+     state, lock, schema, or mode.
+  Reserve `Deferred: #<N>` strictly for genuinely out-of-brief work: a pre-existing behaviour the
+  PR only exposes, an edge case on an adjacent untouched path, a broader refactor, or hardening
+  that would add new state, a new lock, a new schema, a new mode, or an unspecified behaviour
+  choice.
+- **On round 2 and later, keep fixing P0, P1, and cheap in-scope P2s on fix-commit lines.** A P2
+  raised on round 2+ about untouched Round-1 code is a follow-up (`Deferred: #<N>`) unless it is
+  a trivial correction; a P2 raised on lines added or modified by your fix commits follows the
+  same cheap in-scope rule above (fix rule breaks, missing tests for the fix, doc/config drift,
+  or localized `<=25`-line fixes with no new state/lock/schema/mode). (Round 1 is the first review
   of the PR's head; round 2 is the first review of your fixes.)
 - **A finding that needs a behaviour choice the brief does not make** — two reasonable answers,
   each with a cost a person would weigh — is neither fixed nor deferred silently. Reply
