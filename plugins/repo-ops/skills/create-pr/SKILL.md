@@ -151,24 +151,35 @@ body would report a review that never looked at the change. So before the gates:
   only copy of the pre-gate work. Never delete `$SNAP` unless the after-manifest matched the
   before-manifest. Every edit a gate keeps must be inside `$WT`.
 
+- **Diff-size check (`>400` code lines)** — Before running the pre-flight gates on a new PR, check
+  changed code lines (`git -C "$WT" diff --numstat origin/<config.defaultBranch>...HEAD`, ignoring
+  docs, lockfiles, and fixtures). When a diff exceeds ~400 changed code lines and spans independent
+  units (for example, preparatory refactors, schema/config setup, and feature wiring), suggest
+  splitting it into stacked, focused PRs before opening because smaller PRs carry lower defect
+  density and review churn. If the user confirms a single PR is intentional (or the session is
+  executing an approved single-PR plan), proceed.
+
 1. **Simplify** — invoke the built-in `/simplify` skill (Skill tool, `skill: "simplify"`) on the
-   branch's changes. It runs **first** because it may edit code, and every later gate has to check
-   the simplified result, not the code as it stood before. Review what it changed with
-   `git -C "$WT" diff` and keep only the edits that preserve behaviour and belong in this PR's
-   scope; revert the rest. Skip it for a diff that touches no code (docs-only or config-only, the
-   same diffs that may skip Build, Type check and Tests below), and say in the PR body that it was
-   skipped and why. If the `simplify` skill is not available in the session, say so in the PR body
+   branch's changes. Interactive PR sessions run this gate just as consistently as automated flows:
+   never skip it on a code PR for speed. It runs **first** because it may edit code, and every
+   later gate has to check the simplified result, not the code as it stood before. Review what it
+   changed with `git -C "$WT" diff` and keep only the edits that preserve behaviour and belong in
+   this PR's scope; revert the rest. Skip it only for a diff that touches no code (docs-only or
+   config-only, the same diffs that may skip Build, Type check and Tests below) or when the `simplify`
+   skill is genuinely unavailable in the session, and say in the PR body that it was skipped and why
    — never skip it silently and never report it as run.
 2. **Self-review** — invoke the built-in `code-review` skill (Skill tool, `skill: "code-review"`,
    `args: "medium --fix <branch>"`, where `<branch>` is the PR branch, run from `$WT` as above) on
-   the branch's changes. Never omit the target: with none, `code-review` reviews the session's own
-   diff. It runs after Simplify and before Format, so every later gate checks the fixed code:
-   `/simplify` covers quality, `code-review` hunts correctness bugs. Never use the `ultra` level —
-   it is a billed, user-triggered cloud review an agent must not launch. Review what `--fix`
+   the branch's changes. Interactive PR sessions run this gate consistently before opening a PR:
+   never skip it on a code PR for speed. Never omit the target: with none, `code-review` reviews
+   the session's own diff. It runs after Simplify and before Format, so every later gate checks the
+   fixed code: `/simplify` covers quality, `code-review` hunts correctness bugs. Never use the `ultra`
+   level — it is a billed, user-triggered cloud review an agent must not launch. Review what `--fix`
    changed with `git -C "$WT" diff` and keep only the edits that fix a real defect within this
-   PR's scope; revert the rest. Skip it for a diff that touches no code, as for Simplify, and say
-   in the PR body that it was skipped and why. If the `code-review` skill is not available in the
-   session, say so in the PR body — never skip it silently and never report it as run. Record the outcome as one line in the PR body's reviewer-facing section, e.g.
+   PR's scope; revert the rest. Skip it only for a diff that touches no code or when the
+   `code-review` skill is genuinely unavailable in the session, and say in the PR body that it was
+   skipped and why — never skip it silently and never report it as run. Record the outcome as one
+   line in the PR body's reviewer-facing section, e.g.
    `code-review (medium): 4 findings, 3 fixed, 1 not a defect — <one-line why>`, so downstream
    reviewers see what was already considered. It runs when the PR is created, not on every later
    push: a review-response loop does not repeat it.
