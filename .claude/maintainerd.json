@@ -15,7 +15,8 @@
       "checkName": "Vycari Review",
       "checkApp": "vycari-review",
       "maxRounds": 3,
-      "vrOnlyMaxLines": 100,
+      "vrOnlyMaxLines": 500,
+      "vrOnlyAuditEvery": 10,
       "unavailableMinutes": 45,
       "disputePrefix": "Disputed:",
       "verifyGateFixes": true
