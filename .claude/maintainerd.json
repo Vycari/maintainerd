@@ -19,7 +19,8 @@
       "vrOnlyAuditEvery": 10,
       "unavailableMinutes": 45,
       "disputePrefix": "Disputed:",
-      "verifyGateFixes": true
+      "verifyGateFixes": true,
+      "approveOnClear": true
     }
   }
 }
